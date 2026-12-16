@@ -1,0 +1,575 @@
+{
+  "datasetAudit": {
+    "datasetPath": "datasets\\defects",
+    "totalImages": 1108,
+    "classes": [
+      {
+        "name": "broken_end",
+        "count": 89
+      },
+      {
+        "name": "hole",
+        "count": 238
+      },
+      {
+        "name": "oil_spot",
+        "count": 781
+      }
+    ],
+    "duplicatesRemoved": 1049,
+    "corruptedRemoved": 0,
+    "splitCounts": {
+      "train": 719,
+      "val": 167,
+      "testStandard": 111,
+      "testVarying": 111,
+      "testIndependent": 0
+    }
+  },
+  "results": [
+    {
+      "architecture": "MobileNetV2",
+      "conditionMode": "Standard Baseline",
+      "testSplit": "Standard Test",
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1Score": 1.0,
+      "modelSizeMb": 8.472,
+      "parametersMillions": 2.228,
+      "inferenceTimeMs": 5.57,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            0,
+            78
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV2",
+      "conditionMode": "Standard Baseline",
+      "testSplit": "Varying Conditions Test",
+      "accuracy": 0.982,
+      "precision": 0.9744,
+      "recall": 0.9915,
+      "f1Score": 0.9823,
+      "modelSizeMb": 8.472,
+      "parametersMillions": 2.228,
+      "inferenceTimeMs": 5.5,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 0.9231,
+          "recall": 1.0,
+          "f1Score": 0.96,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 0.9744,
+          "f1Score": 0.987,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            2,
+            76
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV2",
+      "conditionMode": "Condition-Aware",
+      "testSplit": "Standard Test",
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1Score": 1.0,
+      "modelSizeMb": 8.472,
+      "parametersMillions": 2.228,
+      "inferenceTimeMs": 5.42,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            0,
+            78
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV2",
+      "conditionMode": "Condition-Aware",
+      "testSplit": "Varying Conditions Test",
+      "accuracy": 0.982,
+      "precision": 0.9744,
+      "recall": 0.9915,
+      "f1Score": 0.9823,
+      "modelSizeMb": 8.472,
+      "parametersMillions": 2.228,
+      "inferenceTimeMs": 5.99,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 0.9231,
+          "recall": 1.0,
+          "f1Score": 0.96,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 0.9744,
+          "f1Score": 0.987,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            2,
+            76
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV3Small",
+      "conditionMode": "Standard Baseline",
+      "testSplit": "Standard Test",
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1Score": 1.0,
+      "modelSizeMb": 5.811,
+      "parametersMillions": 1.521,
+      "inferenceTimeMs": 2.25,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            0,
+            78
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV3Small",
+      "conditionMode": "Standard Baseline",
+      "testSplit": "Varying Conditions Test",
+      "accuracy": 0.964,
+      "precision": 0.9405,
+      "recall": 0.9405,
+      "f1Score": 0.9405,
+      "modelSizeMb": 5.811,
+      "parametersMillions": 1.521,
+      "inferenceTimeMs": 2.37,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 0.8889,
+          "recall": 0.8889,
+          "f1Score": 0.8889,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 0.9583,
+          "recall": 0.9583,
+          "f1Score": 0.9583,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 0.9744,
+          "recall": 0.9744,
+          "f1Score": 0.9744,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            8,
+            0,
+            1
+          ],
+          [
+            0,
+            23,
+            1
+          ],
+          [
+            1,
+            1,
+            76
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV3Small",
+      "conditionMode": "Condition-Aware",
+      "testSplit": "Standard Test",
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1Score": 1.0,
+      "modelSizeMb": 5.811,
+      "parametersMillions": 1.521,
+      "inferenceTimeMs": 2.43,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            0,
+            78
+          ]
+        ]
+      }
+    },
+    {
+      "architecture": "MobileNetV3Small",
+      "conditionMode": "Condition-Aware",
+      "testSplit": "Varying Conditions Test",
+      "accuracy": 0.982,
+      "precision": 0.9744,
+      "recall": 0.9915,
+      "f1Score": 0.9823,
+      "modelSizeMb": 5.811,
+      "parametersMillions": 1.521,
+      "inferenceTimeMs": 2.31,
+      "perClass": [
+        {
+          "className": "broken_end",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1Score": 1.0,
+          "support": 9
+        },
+        {
+          "className": "hole",
+          "precision": 0.9231,
+          "recall": 1.0,
+          "f1Score": 0.96,
+          "support": 24
+        },
+        {
+          "className": "oil_spot",
+          "precision": 1.0,
+          "recall": 0.9744,
+          "f1Score": 0.987,
+          "support": 78
+        }
+      ],
+      "confusionMatrix": {
+        "labels": [
+          "broken_end",
+          "hole",
+          "oil_spot"
+        ],
+        "matrix": [
+          [
+            9,
+            0,
+            0
+          ],
+          [
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            2,
+            76
+          ]
+        ]
+      }
+    }
+  ],
+  "conditionBreakdown": [
+    {
+      "condition": "Low Brightness",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 12
+    },
+    {
+      "condition": "High Brightness",
+      "standardModelAcc": 0.9091,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Uneven Illumination",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Shadows",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 0.9091,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Defocus Blur",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Motion Blur",
+      "standardModelAcc": 0.9091,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Sensor Noise",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Camera Distance",
+      "standardModelAcc": 0.9091,
+      "conditionAwareAcc": 0.9091,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Fabric Orientation",
+      "standardModelAcc": 0.9091,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    },
+    {
+      "condition": "Low Resolution",
+      "standardModelAcc": 1.0,
+      "conditionAwareAcc": 1.0,
+      "sampleCount": 11
+    }
+  ],
+  "materialEvaluations": [],
+  "localizationMetrics": {
+    "architecture": "YOLOv8n",
+    "mAP50": 0.7064,
+    "mAP50_95": 0.3518,
+    "meanIoU": null,
+    "evaluatedImages": null
+  },
+  "generatedAt": "2026-12-11T05:42:35.387493+00:00",
+  "seed": 42
+}

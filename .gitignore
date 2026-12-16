@@ -1,0 +1,53 @@
+
+# Dependencies and build
+node_modules/
+build/
+dist/
+coverage/
+
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Sensitive configuration
+.env*
+!.env.example
+
+# Training outputs
+runs/
+*.log
+
+# Dataset files
+data/
+datasets/
+
+# Temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Keep trained production models
+!models/
+# Local audit and annotation review data
+reports/# Training checkpoints
+ml/checkpoints/node_modules/
+build/
+dist/
+coverage/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env*
+!.env.example
+data/
+datasets/
+runs/
+reports/
+**/reports/
+ml/checkpoints/
+.DS_Store
+Thumbs.db
+*.tmp

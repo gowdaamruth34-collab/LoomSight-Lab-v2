@@ -1,0 +1,72 @@
+{
+  "architecture": "YOLOv8n",
+  "dataset": "LoomSight localization",
+  "classes": [
+    "broken_end",
+    "hole",
+    "oil_spot"
+  ],
+  "inputSize": [
+    320,
+    320
+  ],
+  "confidenceThreshold": 0.35,
+  "classConfidenceThresholds": {
+    "hole": 0.2
+  },
+  "validationMetrics": {
+    "mAP50": 0.2331,
+    "mAP50_95": 0.1358
+  },
+  "testMetrics": {
+    "mAP50": 0.3122,
+    "mAP50_95": 0.2192
+  },
+  "datasetCounts": {
+    "train": {
+      "images": 1104,
+      "boxes": 1197,
+      "emptyLabels": 0,
+      "classCounts": {
+        "broken_end": 529,
+        "hole": 557,
+        "oil_spot": 111
+      }
+    },
+    "val": {
+      "images": 149,
+      "boxes": 163,
+      "emptyLabels": 0,
+      "classCounts": {
+        "broken_end": 69,
+        "hole": 64,
+        "oil_spot": 30
+      }
+    },
+    "test": {
+      "images": 146,
+      "boxes": 149,
+      "emptyLabels": 0,
+      "classCounts": {
+        "broken_end": 67,
+        "hole": 68,
+        "oil_spot": 14
+      }
+    }
+  },
+  "onnx": {
+    "inputName": "images",
+    "inputShape": [
+      1,
+      3,
+      320,
+      320
+    ],
+    "outputName": "output0",
+    "outputShape": [
+      1,
+      7,
+      2100
+    ]
+  }
+}

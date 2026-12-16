@@ -1,0 +1,28 @@
+{
+  "architecture": "YOLOv8n",
+  "dataset": "BDFD9",
+  "classes": [
+    "DropStitch",
+    "Hole",
+    "Horizontal LineMark",
+    "Knot",
+    "Oil Spot",
+    "Setup",
+    "Slub",
+    "Vertical LineMark",
+    "Yarn Dust"
+  ],
+  "inputSize": [
+    320,
+    320
+  ],
+  "confidenceThreshold": 0.35,
+  "validationMetrics": {
+    "mAP50": 0.1878,
+    "mAP50_95": 0.0736
+  },
+  "testMetrics": {
+    "mAP50": 0.2086,
+    "mAP50_95": 0.0935
+  }
+}

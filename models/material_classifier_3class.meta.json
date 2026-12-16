@@ -1,0 +1,21 @@
+{
+  "architecture": "MobileNetV3Small",
+  "classes": [
+    "Cotton",
+    "Mixed",
+    "Polyester"
+  ],
+  "inputSize": [
+    224,
+    224
+  ],
+  "parameterCount": 1520931,
+  "confidenceThreshold": 0.65,
+  "normalClassNames": [
+    "normal",
+    "normal_fabric",
+    "good",
+    "clean",
+    "defect_free"
+  ]
+}

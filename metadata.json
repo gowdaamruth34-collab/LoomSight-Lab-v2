@@ -1,0 +1,6 @@
+{
+  "name": "LoomSight Lab",
+  "description": "Lightweight Deep Learning Textile Fabric Defect Inspection System with real-time camera guidance, image quality evaluation, ONNX inference, and condition-aware research evaluation.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
