@@ -6,12 +6,15 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import type {
+  ActualDefectGroundTruth,
+  BoxReviewVerdict,
   CalibrationSettings,
   DashboardStats,
   ExperimentResultsPayload,
   InspectionSession,
   ModelSlotId,
   SectionRecord,
+  SectionVerification,
 } from './src/types/inspection.ts';
 import {
   createPreviewDataUrl,
@@ -24,16 +27,32 @@ import {
   listUnregisteredModels,
   releaseLoadedModelSessions,
   runSectionInference,
+  validateDirectLocalizerFiles,
   validateModelCandidateFiles,
   verifyModelInference,
   verifyModelCandidateInference,
 } from './server/onnxEngine.ts';
+import { runVisualDefectInspection } from './server/geminiInspector.ts';
+// TEMPORARY DIRECT LOCALIZER UPLOADER — safe to remove after Phase 2 verification
+import {
+  DIRECT_CHUNK_MAX_BYTES,
+  DirectUploadHttpError,
+  MAX_LOCALIZER_ONNX_BYTES,
+  abortDirectLocalizerChunkSession,
+  appendDirectLocalizerChunk,
+  commitDirectLocalizerChunkSession,
+  getDirectLocalizerDiskStatus,
+  initDirectLocalizerChunkSession,
+  processDirectLocalizerUpload,
+  verifyConfiguredAdminToken,
+} from './server/directLocalizerUpload.ts';
 import {
   DEFAULT_CALIBRATION_SETTINGS,
   MODELS_DIR,
   UPLOADS_DIR,
   deleteSessionById,
   ensureDirectories,
+  extractUploadFilename,
   getSessionById,
   loadSessions,
   loadSettings,
@@ -43,7 +62,7 @@ import {
 } from './server/storage.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = process.env.HOST?.trim() || '127.0.0.1';
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
 const MODEL_CANDIDATES_DIR = path.resolve(MODELS_DIR, '.candidates');
 const MODEL_IDS: ModelSlotId[] = [
   'defect_classifier_cond',
@@ -163,6 +182,39 @@ const modelUpload = multer({
   }),
   limits: { fileSize: 120 * 1024 * 1024 },
 });
+
+// TEMPORARY DIRECT LOCALIZER UPLOADER — safe to remove after Phase 2 verification
+const directLocalizerUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, file, cb) => {
+      const safe = `direct_loc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${path.basename(file.originalname)}`;
+      cb(null, safe);
+    },
+  }),
+  limits: { fileSize: MAX_LOCALIZER_ONNX_BYTES, files: 4 },
+});
+
+const directLocalizerChunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: DIRECT_CHUNK_MAX_BYTES, files: 1 },
+});
+
+function requireDirectLocalizerAdminToken(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const auth = verifyConfiguredAdminToken(
+    process.env.LOOMSIGHT_MODEL_ADMIN_TOKEN,
+    req.get('authorization')
+  );
+  if (!auth.ok) {
+    res.status(auth.status).json({ error: auth.error, code: auth.code });
+    return;
+  }
+  next();
+}
 
 function sanitizeText(val: unknown, maxLen = 240): string {
   if (typeof val !== 'string') return '';
@@ -334,6 +386,194 @@ async function startServer() {
     const unregisteredFiles = listUnregisteredModels();
     res.json({ models, unregisteredFiles });
   });
+
+  // TEMPORARY DIRECT LOCALIZER UPLOADER — safe to remove after Phase 2 verification
+  app.get('/api/models/direct-localizer-status', (_req, res) => {
+    res.json(getDirectLocalizerDiskStatus(MODELS_DIR));
+  });
+
+  app.post(
+    '/api/models/direct-localizer-upload',
+    requireDirectLocalizerAdminToken,
+    directLocalizerUpload.array('files', 4),
+    async (req, res) => {
+      const uploaded = (req.files as Express.Multer.File[] | undefined) || [];
+      try {
+        const confirmOverwrite =
+          typeof req.body?.confirmOverwrite === 'string'
+            ? req.body.confirmOverwrite
+            : undefined;
+        const declaredOnnxSize =
+          req.body?.declaredOnnxSize !== undefined
+            ? Number(req.body.declaredOnnxSize)
+            : null;
+        const declaredMetaSize =
+          req.body?.declaredMetaSize !== undefined
+            ? Number(req.body.declaredMetaSize)
+            : null;
+
+        const result = await processDirectLocalizerUpload({
+          files: uploaded.map((f) => ({
+            originalname: f.originalname,
+            path: f.path,
+            size: f.size,
+          })),
+          modelsDir: MODELS_DIR,
+          confirmOverwrite,
+          declaredOnnxSize,
+          declaredMetaSize,
+          validatePair: validateDirectLocalizerFiles,
+          beforeActivate: releaseLoadedModelSessions,
+          afterActivate: () => initializeModels(true),
+        });
+
+        res.status(200).json({
+          ...result,
+          diskStatus: getDirectLocalizerDiskStatus(MODELS_DIR),
+          unregisteredFiles: listUnregisteredModels(),
+        });
+      } catch (err) {
+        if (err instanceof DirectUploadHttpError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details || {}),
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Direct localizer upload failed.',
+          code: 'DIRECT_UPLOAD_FAILED',
+        });
+      } finally {
+        for (const f of uploaded) {
+          if (f.path && fs.existsSync(f.path)) {
+            try {
+              fs.unlinkSync(f.path);
+            } catch {
+              // ignore temp cleanup failure
+            }
+          }
+        }
+      }
+    }
+  );
+
+  app.post(
+    '/api/models/direct-localizer-upload/init',
+    requireDirectLocalizerAdminToken,
+    (req, res) => {
+      try {
+        const result = initDirectLocalizerChunkSession({
+          onnxFilename: typeof req.body?.onnxFilename === 'string' ? req.body.onnxFilename : '',
+          metaFilename: typeof req.body?.metaFilename === 'string' ? req.body.metaFilename : '',
+          onnxSize: Number(req.body?.onnxSize),
+          metaSize: Number(req.body?.metaSize),
+          confirmOverwrite:
+            typeof req.body?.confirmOverwrite === 'string' ? req.body.confirmOverwrite : undefined,
+          modelsDir: MODELS_DIR,
+        });
+        res.status(200).json({ ok: true, ...result });
+      } catch (err) {
+        if (err instanceof DirectUploadHttpError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details || {}),
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to initialize direct localizer upload.',
+          code: 'DIRECT_UPLOAD_INIT_FAILED',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/models/direct-localizer-upload/chunk',
+    requireDirectLocalizerAdminToken,
+    directLocalizerChunkUpload.single('chunk'),
+    (req, res) => {
+      try {
+        const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+        const kind = req.body?.kind === 'meta' ? 'meta' : 'onnx';
+        const chunkIndex = Number(req.body?.chunkIndex);
+        const file = req.file;
+        if (!file) {
+          throw new DirectUploadHttpError(400, 'INCOMPLETE_UPLOAD', 'No chunk payload received.');
+        }
+        const status = appendDirectLocalizerChunk({
+          uploadId,
+          kind,
+          chunkIndex,
+          buffer: file.buffer,
+        });
+        res.status(200).json({ ok: true, ...status });
+      } catch (err) {
+        if (err instanceof DirectUploadHttpError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details || {}),
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Chunk upload failed.',
+          code: 'DIRECT_UPLOAD_CHUNK_FAILED',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/models/direct-localizer-upload/commit',
+    requireDirectLocalizerAdminToken,
+    async (req, res) => {
+      try {
+        const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+        const confirmOverwrite =
+          typeof req.body?.confirmOverwrite === 'string' ? req.body.confirmOverwrite : undefined;
+        const result = await commitDirectLocalizerChunkSession({
+          uploadId,
+          confirmOverwrite,
+          validatePair: validateDirectLocalizerFiles,
+          beforeActivate: releaseLoadedModelSessions,
+          afterActivate: () => initializeModels(true),
+        });
+        res.status(200).json({
+          ...result,
+          diskStatus: getDirectLocalizerDiskStatus(MODELS_DIR),
+          unregisteredFiles: listUnregisteredModels(),
+        });
+      } catch (err) {
+        if (err instanceof DirectUploadHttpError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details || {}),
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Direct localizer commit failed.',
+          code: 'DIRECT_UPLOAD_COMMIT_FAILED',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/models/direct-localizer-upload/abort',
+    requireDirectLocalizerAdminToken,
+    (req, res) => {
+      const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+      abortDirectLocalizerChunkSession(uploadId);
+      res.status(200).json({ ok: true });
+    }
+  );
 
   app.get('/api/models/candidates', requireModelAdmin, (_req, res) => {
     const candidates: ModelCandidateManifest[] = [];
@@ -873,6 +1113,15 @@ async function startServer() {
       const savedExt = detectedFormat === 'png' ? 'png' : 'jpg';
       const storedFilename = `${sectionId}.${savedExt}`;
       const storedPath = resolveSafePath(UPLOADS_DIR, storedFilename);
+      const otherExt = savedExt === 'png' ? 'jpg' : 'png';
+      try {
+        const otherPath = resolveSafePath(UPLOADS_DIR, `${sectionId}.${otherExt}`);
+        if (fs.existsSync(otherPath)) fs.unlinkSync(otherPath);
+        const oldVisionPath = resolveSafePath(UPLOADS_DIR, `${sectionId}_vision.png`);
+        if (fs.existsSync(oldVisionPath)) fs.unlinkSync(oldVisionPath);
+      } catch {
+        // ignore cleanup
+      }
       fs.writeFileSync(storedPath, file.buffer);
 
       const uploadWarning =
@@ -897,7 +1146,7 @@ async function startServer() {
         capturedAt: new Date().toISOString(),
         source,
         originalFilename: path.basename(file.originalname) || storedFilename,
-        originalImageUrl: `/api/uploads/${storedFilename}`,
+        originalImageUrl: `/api/uploads/${storedFilename}?v=${Date.now()}`,
         enhancedImageUrl: inference.enhancedImageUrl,
         enhancementApplied: inference.enhancementApplied,
         enhancementMethod: inference.enhancementMethod,
@@ -1028,6 +1277,15 @@ async function startServer() {
       const savedExt = detectedFormat === 'png' ? 'png' : 'jpg';
       const storedFilename = `${sectionId}.${savedExt}`;
       const storedPath = resolveSafePath(UPLOADS_DIR, storedFilename);
+      const otherExt = savedExt === 'png' ? 'jpg' : 'png';
+      try {
+        const otherPath = resolveSafePath(UPLOADS_DIR, `${sectionId}.${otherExt}`);
+        if (fs.existsSync(otherPath)) fs.unlinkSync(otherPath);
+        const oldVisionPath = resolveSafePath(UPLOADS_DIR, `${sectionId}_vision.png`);
+        if (fs.existsSync(oldVisionPath)) fs.unlinkSync(oldVisionPath);
+      } catch {
+        // ignore cleanup
+      }
       fs.writeFileSync(storedPath, file.buffer);
 
       const uploadWarning =
@@ -1052,7 +1310,7 @@ async function startServer() {
         capturedAt: new Date().toISOString(),
         source,
         originalFilename: path.basename(file.originalname) || storedFilename,
-        originalImageUrl: `/api/uploads/${storedFilename}`,
+        originalImageUrl: `/api/uploads/${storedFilename}?v=${Date.now()}`,
         enhancedImageUrl: inference.enhancedImageUrl,
         enhancementApplied: inference.enhancementApplied,
         enhancementMethod: inference.enhancementMethod,
@@ -1114,7 +1372,11 @@ async function startServer() {
     }
     const section = session.sections[idx];
     try {
-      const fname = section.originalImageUrl.replace('/api/uploads/', '');
+      const fname = extractUploadFilename(section.originalImageUrl);
+      if (!fname) {
+        res.status(404).json({ error: 'Original section image path is missing.' });
+        return;
+      }
       const filePath = resolveSafePath(UPLOADS_DIR, fname);
       if (!fs.existsSync(filePath)) {
         res.status(404).json({ error: 'Original section image file is missing on disk.' });
@@ -1124,13 +1386,24 @@ async function startServer() {
       const settings = loadSettings();
       const { analysis, inference } = await runSectionInference(buffer, section.id, settings, {
         applyEnhancement: section.enhancementApplied,
+        stopOnQualityGate: false,
+        allowSevereQualityOverride: true,
       });
       if (!inference) {
         throw new Error('Inference did not complete during reanalysis.');
       }
+      const uploadWarning =
+        analysis.qualityMetrics.issues.length > 0
+          ? `[${analysis.qualityMetrics.qualitySeverity === 'severe_failure' ? 'Severe Quality Warning' : 'Minor Quality Warning'}] ${analysis.qualityMetrics.issues.map((i) => `${i.title}: ${i.explanation}`).join(' | ')}`
+          : null;
       session.sections[idx] = {
         ...section,
         qualityMetrics: analysis.qualityMetrics,
+        uploadWarning,
+        enhancedImageUrl: inference.enhancedImageUrl,
+        enhancementApplied: inference.enhancementApplied,
+        enhancementMethod: inference.enhancementMethod,
+        enhancementNote: inference.enhancementNote,
         annotatedImageUrl: inference.annotatedImageUrl,
         status: inference.status,
         defectCategory: inference.defectCategory,
@@ -1156,6 +1429,119 @@ async function startServer() {
     }
   });
 
+  app.post('/api/sessions/:id/sections/:sectionId/visual-inspect', async (req, res) => {
+    const session = getSessionById(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Inspection session not found.' });
+      return;
+    }
+    const idx = session.sections.findIndex((s) => s.id === req.params.sectionId);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Section not found.' });
+      return;
+    }
+    const section = session.sections[idx];
+    try {
+      const fname = extractUploadFilename(section.originalImageUrl);
+      if (!fname) {
+        res.status(404).json({ error: 'Original section image path is missing.' });
+        return;
+      }
+      const filePath = resolveSafePath(UPLOADS_DIR, fname);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Original section image file is missing on disk.' });
+        return;
+      }
+      const buffer = fs.readFileSync(filePath);
+      const visualInspection = await runVisualDefectInspection(buffer, section);
+      session.sections[idx] = {
+        ...section,
+        visualInspection,
+      };
+      const updated = upsertSession(session);
+      res.json({
+        section: session.sections[idx],
+        session: updated,
+        visualInspection,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Visual defect inspection failed.';
+      const statusCode = msg.includes('GEMINI_API_KEY') ? 503 : 500;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/sessions/:id/sections/:sectionId/verification', (req, res) => {
+    const session = getSessionById(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Inspection session not found.' });
+      return;
+    }
+    const idx = session.sections.findIndex((s) => s.id === req.params.sectionId);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Section not found.' });
+      return;
+    }
+
+    const section = session.sections[idx];
+    const allowedGroundTruths: ActualDefectGroundTruth[] = [
+      'unreviewed',
+      'broken_end',
+      'hole',
+      'oil_spot',
+      'multiple',
+      'defect_free',
+    ];
+    const allowedVerdicts: BoxReviewVerdict[] = [
+      'unreviewed',
+      'match',
+      'false_positive',
+    ];
+
+    const rawGroundTruth = req.body?.groundTruth;
+    if (
+      typeof rawGroundTruth !== 'string' ||
+      !allowedGroundTruths.includes(rawGroundTruth as ActualDefectGroundTruth)
+    ) {
+      res.status(400).json({ error: 'Invalid groundTruth verification category.' });
+      return;
+    }
+
+    const rawVerdicts = Array.isArray(req.body?.boxVerdicts)
+      ? req.body.boxVerdicts
+      : [];
+    const boxVerdicts: BoxReviewVerdict[] = section.defectBoxes.map((_, boxIdx) => {
+      const val = rawVerdicts[boxIdx];
+      return typeof val === 'string' &&
+        allowedVerdicts.includes(val as BoxReviewVerdict)
+        ? (val as BoxReviewVerdict)
+        : 'unreviewed';
+    });
+
+    const parsedMissed = Number(req.body?.missedDefects ?? 0);
+    if (!Number.isInteger(parsedMissed) || parsedMissed < 0 || parsedMissed > 50) {
+      res.status(400).json({
+        error: 'missedDefects must be an integer between 0 and 50.',
+      });
+      return;
+    }
+
+    const verification: SectionVerification = {
+      groundTruth: rawGroundTruth as ActualDefectGroundTruth,
+      boxVerdicts,
+      missedDefects: parsedMissed,
+      notes: sanitizeText(req.body?.notes, 400),
+      verifiedAt: new Date().toISOString(),
+    };
+
+    session.sections[idx] = {
+      ...section,
+      verification,
+    };
+    const updated = upsertSession(session);
+    res.json({ section: session.sections[idx], session: updated });
+  });
+
   app.post('/api/sessions/:id/analyze-all', async (req, res) => {
     const session = getSessionById(req.params.id);
     if (!session) {
@@ -1165,17 +1551,29 @@ async function startServer() {
     const settings = loadSettings();
     for (let i = 0; i < session.sections.length; i++) {
       const sec = session.sections[i];
-      const fname = sec.originalImageUrl.replace('/api/uploads/', '');
+      const fname = extractUploadFilename(sec.originalImageUrl);
+      if (!fname) continue;
       const filePath = resolveSafePath(UPLOADS_DIR, fname);
       if (!fs.existsSync(filePath)) continue;
       const buffer = fs.readFileSync(filePath);
       const { analysis, inference } = await runSectionInference(buffer, sec.id, settings, {
         applyEnhancement: sec.enhancementApplied,
+        stopOnQualityGate: false,
+        allowSevereQualityOverride: true,
       });
       if (!inference) continue;
+      const uploadWarning =
+        analysis.qualityMetrics.issues.length > 0
+          ? `[${analysis.qualityMetrics.qualitySeverity === 'severe_failure' ? 'Severe Quality Warning' : 'Minor Quality Warning'}] ${analysis.qualityMetrics.issues.map((item) => `${item.title}: ${item.explanation}`).join(' | ')}`
+          : null;
       session.sections[i] = {
         ...sec,
         qualityMetrics: analysis.qualityMetrics,
+        uploadWarning,
+        enhancedImageUrl: inference.enhancedImageUrl,
+        enhancementApplied: inference.enhancementApplied,
+        enhancementMethod: inference.enhancementMethod,
+        enhancementNote: inference.enhancementNote,
         annotatedImageUrl: inference.annotatedImageUrl,
         status: inference.status,
         defectCategory: inference.defectCategory,
@@ -1213,10 +1611,12 @@ async function startServer() {
       target.originalImageUrl,
       target.enhancedImageUrl,
       target.annotatedImageUrl,
+      target.visualInspection?.annotatedImageUrl,
     ]) {
-      if (url && url.startsWith('/api/uploads/')) {
+      const fname = extractUploadFilename(url);
+      if (fname) {
         try {
-          const full = resolveSafePath(UPLOADS_DIR, url.replace('/api/uploads/', ''));
+          const full = resolveSafePath(UPLOADS_DIR, fname);
           if (fs.existsSync(full)) fs.unlinkSync(full);
         } catch {
           // ignore
@@ -1239,6 +1639,7 @@ async function startServer() {
         res.status(404).json({ error: 'File not found.' });
         return;
       }
+      res.setHeader('Cache-Control', 'no-store, must-revalidate');
       res.sendFile(safePath);
     } catch {
       res.status(400).json({ error: 'Invalid filename.' });
@@ -1262,19 +1663,21 @@ async function startServer() {
   );
 
   // Vite dev middleware vs production static dist
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
-    });
+  if (process.env.LOOMSIGHT_DISABLE_VITE !== '1') {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true, allowedHosts: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(distPath, 'index.html'));
+      });
+    }
   }
 
   app.listen(PORT, HOST, () => {

@@ -1,6 +1,7 @@
 """Export an explicitly approved localization review into a new dataset version."""
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -8,17 +9,21 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
 from review_localization_dataset import (
     DATASET_ROOT,
+    DEFAULT_DHASH_THRESHOLD,
+    LEGACY_V001_CLASSES,
     PROJECT_ROOT,
     REVIEW_ROOT,
     SPLITS,
+    SUPPORTED_REVIEW_SCOPES,
     TARGET_CLASSES,
     VERSION_PATTERN,
+    added_sidecar_path,
     annotation_id,
     build_duplicate_cases,
     coordinates,
@@ -53,8 +58,11 @@ class DisjointSet:
 
 
 def valid_box(box: dict) -> bool:
+    required = ("cx", "cy", "width", "height")
+    if not all(key in box for key in required):
+        return False
     values = (box["cx"], box["cy"], box["width"], box["height"])
-    if not all(isinstance(value, (int, float)) for value in values):
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
         return False
     cx, cy, width, height = values
     if not (0 <= cx <= 1 and 0 <= cy <= 1 and 0 < width <= 1 and 0 < height <= 1):
@@ -68,7 +76,33 @@ def valid_box(box: dict) -> bool:
     )
 
 
-def validate_annotation_events(annotations: List[dict], events: Dict[str, dict]):
+def _validate_class_change(
+    event: dict,
+    box: dict,
+    class_names: List[str],
+    require_change: bool,
+) -> Optional[str]:
+    cid = event.get("corrected_class_id")
+    cname = event.get("corrected_class_name")
+    if cid is None and cname is None:
+        if require_change:
+            return "Reassign event lacks corrected class metadata"
+        return None
+    if isinstance(cid, bool) or not isinstance(cid, int) or not 0 <= cid < len(class_names):
+        return f"Invalid corrected_class_id: {cid}"
+    if cname != class_names[cid]:
+        return f"Mismatched corrected_class_name {cname!r} for class_id {cid}"
+    if require_change and cid == box["class_id"]:
+        return "Reassign event did not change class_id"
+    return None
+
+
+def validate_annotation_events(
+    annotations: List[dict],
+    events: Dict[str, dict],
+    class_names: Optional[List[str]] = None,
+):
+    effective_class_names = list(class_names) if class_names else list(TARGET_CLASSES)
     errors = []
     annotation_by_id = {item["annotation_id"]: item for item in annotations}
     for item in annotations:
@@ -102,18 +136,42 @@ def validate_annotation_events(annotations: List[dict], events: Dict[str, dict])
         if decision == "uncertain":
             errors.append(f"Uncertain annotation remains: {item['annotation_id']}")
         elif decision == "correct":
-            if resolution != "keep" or event.get("corrected_coordinates") is not None:
+            if (
+                resolution != "keep"
+                or event.get("corrected_coordinates") is not None
+                or event.get("corrected_class_id") is not None
+                or event.get("corrected_class_name") is not None
+            ):
                 errors.append(f"Invalid Correct event: {item['annotation_id']}")
         elif decision == "incorrect":
             if resolution == "replace":
                 corrected = event.get("corrected_coordinates")
                 if not isinstance(corrected, dict) or not valid_box(corrected):
                     errors.append(f"Invalid corrected box: {item['annotation_id']}")
-            elif resolution == "remove":
+                else:
+                    class_err = _validate_class_change(
+                        event, box, effective_class_names, require_change=False
+                    )
+                    if class_err:
+                        errors.append(f"{class_err}: {item['annotation_id']}")
+            elif resolution == "reassign":
                 if event.get("corrected_coordinates") is not None:
-                    errors.append(f"Remove event unexpectedly has a box: {item['annotation_id']}")
+                    errors.append(f"Reassign event unexpectedly has coordinates: {item['annotation_id']}")
+                else:
+                    class_err = _validate_class_change(
+                        event, box, effective_class_names, require_change=True
+                    )
+                    if class_err:
+                        errors.append(f"{class_err}: {item['annotation_id']}")
+            elif resolution == "remove":
+                if (
+                    event.get("corrected_coordinates") is not None
+                    or event.get("corrected_class_id") is not None
+                    or event.get("corrected_class_name") is not None
+                ):
+                    errors.append(f"Remove event unexpectedly has correction payload: {item['annotation_id']}")
             else:
-                errors.append(f"Incorrect annotation lacks replacement/removal: {item['annotation_id']}")
+                errors.append(f"Incorrect annotation lacks replacement/reassignment/removal: {item['annotation_id']}")
         else:
             errors.append(f"Invalid decision value for {item['annotation_id']}: {decision}")
 
@@ -123,16 +181,86 @@ def validate_annotation_events(annotations: List[dict], events: Dict[str, dict])
     return errors
 
 
+def validate_added_annotation_events(
+    records: List[dict],
+    added_events: Dict[str, dict],
+    class_names: List[str],
+    review_scope: Iterable[str] = TARGET_CLASSES,
+) -> List[str]:
+    errors = []
+    allowed_scope = set(review_scope)
+    record_by_id = {record["image_id"]: record for record in records}
+    for added_id, event in sorted(added_events.items()):
+        record = record_by_id.get(event.get("image_id"))
+        if record is None:
+            errors.append(f"Added annotation references unknown image: {added_id}")
+            continue
+        if (
+            event.get("label_path") != relative_path(record["label_path"])
+            or event.get("source_path") != relative_path(record["source_image"])
+            or event.get("source_filename") != record["source_filename"]
+            or event.get("source_group") != record["source_group"]
+            or event.get("split") != record["split"]
+            or event.get("image_sha256") != record["image_sha256"]
+            or event.get("label_sha256") != record["label_sha256"]
+            or event.get("source_sha256") != record["source_sha256"]
+        ):
+            errors.append(f"Stale or mismatched added annotation event: {added_id}")
+            continue
+        if not isinstance(event.get("reviewer"), str) or not event["reviewer"].strip():
+            errors.append(f"Added annotation has no reviewer: {added_id}")
+            continue
+        decision = event.get("decision")
+        resolution = event.get("resolution")
+        if decision == "uncertain":
+            errors.append(f"Uncertain added annotation remains: {added_id}")
+        elif decision == "remove":
+            if resolution != "remove":
+                errors.append(f"Invalid removal resolution for added annotation: {added_id}")
+        elif decision == "add":
+            if resolution != "add":
+                errors.append(f"Invalid add resolution for added annotation: {added_id}")
+                continue
+            cid = event.get("class_id")
+            cname = event.get("class_name")
+            coords = event.get("coordinates")
+            if (
+                isinstance(cid, bool)
+                or not isinstance(cid, int)
+                or not 0 <= cid < len(class_names)
+                or class_names[cid] != cname
+            ):
+                errors.append(f"Invalid class on added annotation {added_id}: {cid}/{cname}")
+                continue
+            if cname not in allowed_scope:
+                errors.append(f"Added annotation class {cname} is outside review scope: {added_id}")
+                continue
+            if not isinstance(coords, dict) or not valid_box(coords):
+                errors.append(f"Invalid box coordinates on added annotation: {added_id}")
+        else:
+            errors.append(f"Invalid decision on added annotation {added_id}: {decision}")
+    return errors
+
+
 def resolve_split_assignments(records: List[dict], cases: List[dict], duplicate_events: Dict[str, dict]):
     errors = []
     record_by_id = {record["image_id"]: record for record in records}
     sets = DisjointSet(record_by_id)
+
     source_members = defaultdict(list)
+    image_sha_members = defaultdict(list)
+    source_sha_members = defaultdict(list)
     for record in records:
         source_members[record["source_group"]].append(record["image_id"])
-    for image_ids in source_members.values():
-        for image_id in image_ids[1:]:
-            sets.union(image_ids[0], image_id)
+        if record.get("image_sha256"):
+            image_sha_members[record["image_sha256"]].append(record["image_id"])
+        if record.get("source_sha256"):
+            source_sha_members[record["source_sha256"]].append(record["image_id"])
+
+    for grouped_lists in (source_members, image_sha_members, source_sha_members):
+        for image_ids in grouped_lists.values():
+            for image_id in image_ids[1:]:
+                sets.union(image_ids[0], image_id)
 
     requested_splits = defaultdict(set)
     for case in cases:
@@ -176,7 +304,27 @@ def resolve_split_assignments(records: List[dict], cases: List[dict], duplicate_
                 sets.union(left, right)
                 requested_splits[left].add(destination)
                 requested_splits[right].add(destination)
-        elif decision != "different_scenes":
+        elif decision == "different_scenes":
+            exact_sha = bool(
+                case.get("exact_sha256")
+                or (
+                    case["left"].get("source_sha256")
+                    and case["left"].get("source_sha256") == case["right"].get("source_sha256")
+                )
+                or (
+                    case["left"].get("image_sha256")
+                    and case["left"].get("image_sha256") == case["right"].get("image_sha256")
+                )
+            )
+            if exact_sha:
+                errors.append(
+                    f"Exact SHA-256 duplicate pair cannot be marked different_scenes across splits: {case['pair_id']}"
+                )
+            elif case.get("same_source_group"):
+                errors.append(
+                    f"Same-source-group pair cannot be marked different_scenes across splits: {case['pair_id']}"
+                )
+        else:
             errors.append(f"Invalid duplicate decision for {case['pair_id']}: {decision}")
 
     component_members = defaultdict(list)
@@ -196,7 +344,7 @@ def resolve_split_assignments(records: List[dict], cases: List[dict], duplicate_
             continue
         if len(existing) > 1 and not requested:
             errors.append(
-                f"Related source images cross splits without an approved grouping decision: {sorted(members)}"
+                f"Related or duplicate source images cross splits without an approved grouping decision: {sorted(members)}"
             )
             continue
         destination = next(iter(requested)) if requested else next(iter(existing))
@@ -212,7 +360,10 @@ def build_corrected_lines(
     record: dict,
     class_names: List[str],
     annotation_events: Dict[str, dict],
+    review_scope: Iterable[str] = TARGET_CLASSES,
+    added_events: Optional[Dict[str, dict]] = None,
 ) -> Tuple[List[str], List[dict]]:
+    allowed_scope = set(review_scope)
     source_lines = record["label_path"].read_text(encoding="utf-8-sig").splitlines()
     boxes_by_line = {box["line_number"]: box for box in record["boxes"]}
     output_lines = []
@@ -224,21 +375,42 @@ def build_corrected_lines(
         box = boxes_by_line.get(line_number)
         if box is None:
             raise ValueError(f"Could not map source label line {line_number}: {record['label_path']}")
-        if box["class_name"] in TARGET_CLASSES:
+        if box["class_name"] in allowed_scope:
             event = annotation_events[annotation_id(record["image_id"], box)]
             if event["decision"] == "incorrect" and event["resolution"] == "remove":
                 continue
             if event["decision"] == "incorrect" and event["resolution"] == "replace":
                 corrected = event["corrected_coordinates"]
+                eff_class_id = (
+                    event["corrected_class_id"]
+                    if isinstance(event.get("corrected_class_id"), int)
+                    else box["class_id"]
+                )
+                eff_class_name = class_names[eff_class_id]
                 output_line = (
-                    f"{box['class_id']} {corrected['cx']:.12g} {corrected['cy']:.12g} "
+                    f"{eff_class_id} {corrected['cx']:.12g} {corrected['cy']:.12g} "
                     f"{corrected['width']:.12g} {corrected['height']:.12g}"
                 )
                 output_lines.append(output_line)
                 output_boxes.append({
-                    "class_id": box["class_id"],
-                    "class_name": box["class_name"],
+                    "class_id": eff_class_id,
+                    "class_name": eff_class_name,
                     **{key: float(corrected[key]) for key in ("cx", "cy", "width", "height")},
+                })
+                continue
+            if event["decision"] == "incorrect" and event["resolution"] == "reassign":
+                eff_class_id = event["corrected_class_id"]
+                eff_class_name = class_names[eff_class_id]
+                coords = coordinates(box)
+                output_line = (
+                    f"{eff_class_id} {coords['cx']:.12g} {coords['cy']:.12g} "
+                    f"{coords['width']:.12g} {coords['height']:.12g}"
+                )
+                output_lines.append(output_line)
+                output_boxes.append({
+                    "class_id": eff_class_id,
+                    "class_name": eff_class_name,
+                    **coords,
                 })
                 continue
         output_lines.append(raw_line.strip())
@@ -247,6 +419,27 @@ def build_corrected_lines(
             "class_name": box["class_name"],
             **coordinates(box),
         })
+
+    if added_events:
+        for added_id in sorted(added_events):
+            added = added_events[added_id]
+            if added.get("image_id") != record["image_id"]:
+                continue
+            if added.get("decision") != "add":
+                continue
+            coords = added["coordinates"]
+            cid = added["class_id"]
+            cname = class_names[cid]
+            output_line = (
+                f"{cid} {float(coords['cx']):.12g} {float(coords['cy']):.12g} "
+                f"{float(coords['width']):.12g} {float(coords['height']):.12g}"
+            )
+            output_lines.append(output_line)
+            output_boxes.append({
+                "class_id": cid,
+                "class_name": cname,
+                **{key: float(coords[key]) for key in ("cx", "cy", "width", "height")},
+            })
 
     if not output_lines:
         raise ValueError(
@@ -264,16 +457,27 @@ def build_corrected_lines(
 
 
 def output_image_name(record: dict) -> str:
-    import hashlib
-
     digest = hashlib.sha256(record["image_id"].encode("utf-8")).hexdigest()[:10]
     return f"{Path(record['image_id']).stem}__{digest}{record['image_path'].suffix.lower()}"
 
 
-def build_export_plan(records, class_names, annotation_events, assignments):
+def build_export_plan(
+    records,
+    class_names,
+    annotation_events,
+    assignments,
+    review_scope: Iterable[str] = TARGET_CLASSES,
+    added_events: Optional[Dict[str, dict]] = None,
+):
     planned = []
     for record in records:
-        lines, boxes = build_corrected_lines(record, class_names, annotation_events)
+        lines, boxes = build_corrected_lines(
+            record,
+            class_names,
+            annotation_events,
+            review_scope=review_scope,
+            added_events=added_events,
+        )
         split = assignments[record["image_id"]]
         output_name = output_image_name(record)
         planned.append({
@@ -288,7 +492,12 @@ def build_export_plan(records, class_names, annotation_events, assignments):
     return planned
 
 
-def validate_export_plan(planned: List[dict], class_names: List[str]) -> List[str]:
+def validate_export_plan(
+    planned: List[dict],
+    class_names: List[str],
+    duplicate_events: Optional[Dict[str, dict]] = None,
+    dhash_threshold: Optional[int] = None,
+) -> List[str]:
     errors = []
     image_counts = Counter(item["output_split"] for item in planned)
     if any(image_counts[split] == 0 for split in SPLITS):
@@ -298,11 +507,58 @@ def validate_export_plan(planned: List[dict], class_names: List[str]) -> List[st
         errors.append("Output image filename collision detected.")
 
     group_splits = defaultdict(set)
+    image_sha_splits = defaultdict(set)
+    source_sha_splits = defaultdict(set)
     for item in planned:
         group_splits[item["source_group"]].add(item["output_split"])
+        if item.get("image_sha256"):
+            image_sha_splits[item["image_sha256"]].add(item["output_split"])
+        if item.get("source_sha256"):
+            source_sha_splits[item["source_sha256"]].add(item["output_split"])
+
     for group_id, split_names in group_splits.items():
         if len(split_names) > 1:
             errors.append(f"Source group crosses output splits: {group_id} => {sorted(split_names)}")
+    for sha, split_names in image_sha_splits.items():
+        if len(split_names) > 1:
+            errors.append(f"Image SHA-256 crosses output splits: {sha} => {sorted(split_names)}")
+    for sha, split_names in source_sha_splits.items():
+        if len(split_names) > 1:
+            errors.append(f"Source SHA-256 crosses output splits: {sha} => {sorted(split_names)}")
+
+    if dhash_threshold is not None and duplicate_events is not None:
+        approved_different = set()
+        for event in duplicate_events.values():
+            if event.get("decision") == "different_scenes":
+                left_id = event.get("left", {}).get("image_id")
+                right_id = event.get("right", {}).get("image_id")
+                if left_id and right_id:
+                    approved_different.add(frozenset((left_id, right_id)))
+        ordered = sorted(planned, key=lambda item: item["image_id"])
+        prepared = [
+            (
+                item,
+                int(item["source_dhash"], 16) if item.get("source_dhash") else None,
+                int(item["image_dhash"], 16) if item.get("image_dhash") else None,
+            )
+            for item in ordered
+        ]
+        for idx, (left, l_src_dh, l_img_dh) in enumerate(prepared):
+            for right, r_src_dh, r_img_dh in prepared[idx + 1:]:
+                if left["output_split"] == right["output_split"]:
+                    continue
+                dists = []
+                if l_src_dh is not None and r_src_dh is not None:
+                    dists.append((l_src_dh ^ r_src_dh).bit_count())
+                if l_img_dh is not None and r_img_dh is not None:
+                    dists.append((l_img_dh ^ r_img_dh).bit_count())
+                if dists and min(dists) <= dhash_threshold:
+                    pair_key = frozenset((left["image_id"], right["image_id"]))
+                    if pair_key not in approved_different:
+                        errors.append(
+                            f"Perceptual near-duplicate (dHash={min(dists)}) crosses output splits without different_scenes approval: "
+                            f"{left['image_id']} ({left['output_split']}) <-> {right['image_id']} ({right['output_split']})"
+                        )
 
     for item in planned:
         for box in item["output_boxes"]:
@@ -318,7 +574,11 @@ def summarize(
     class_names: List[str],
     annotation_events: Dict[str, dict],
     duplicate_events: Dict[str, dict],
+    review_scope: Iterable[str] = TARGET_CLASSES,
+    added_events: Optional[Dict[str, dict]] = None,
 ) -> dict:
+    scope_list = list(review_scope)
+    added_map = added_events or {}
     report = {
         "image_count": len(planned),
         "normal_image_count": 0,
@@ -331,12 +591,35 @@ def summarize(
             and event.get("corrected_coordinates") != event.get("original_coordinates")
             for event in annotation_events.values()
         ),
+        "class_reassignments": sum(
+            event.get("decision") == "incorrect"
+            and (
+                event.get("resolution") == "reassign"
+                or (
+                    event.get("resolution") == "replace"
+                    and isinstance(event.get("corrected_class_id"), int)
+                    and event.get("corrected_class_id") != event.get("class_id")
+                )
+            )
+            for event in annotation_events.values()
+        ),
         "removed_annotations": sum(
             event.get("decision") == "incorrect" and event.get("resolution") == "remove"
             for event in annotation_events.values()
         ),
+        "added_annotations": sum(
+            event.get("decision") == "add" and event.get("resolution") == "add"
+            for event in added_map.values()
+        ),
+        "removed_added_annotations": sum(
+            event.get("decision") == "remove"
+            for event in added_map.values()
+        ),
         "uncertain_annotations_remaining": sum(
             event.get("decision") == "uncertain" for event in annotation_events.values()
+        ),
+        "uncertain_added_annotations_remaining": sum(
+            event.get("decision") == "uncertain" for event in added_map.values()
         ),
         "correct_annotations": sum(
             event.get("decision") == "correct" for event in annotation_events.values()
@@ -392,7 +675,7 @@ def summarize(
             event.get("class_name") == class_name
             for event in annotation_events.values()
         )
-        for class_name in TARGET_CLASSES
+        for class_name in scope_list
     }
     return report
 
@@ -452,6 +735,8 @@ def perform_export(
                 "image_sha256": item["image_sha256"],
                 "label_sha256": item["label_sha256"],
                 "source_sha256": item["source_sha256"],
+                "image_dhash": item.get("image_dhash"),
+                "source_dhash": item.get("source_dhash"),
                 "output_image": item["output_image"],
             }
             for item in planned
@@ -462,6 +747,7 @@ def perform_export(
         review_dir = version_directory(review_version)
         for source_name, target_name in (
             ("annotation_decisions.jsonl", "annotation_decision_history.jsonl"),
+            ("added_annotations.jsonl", "added_annotation_history.jsonl"),
             ("duplicate_decisions.jsonl", "duplicate_decision_history.jsonl"),
             ("manifest.json", "review_manifest.json"),
             ("source_inventory.csv", "source_inventory.csv"),
@@ -481,8 +767,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build a separate dataset version from completed human review sidecars."
     )
-    parser.add_argument("--review-version", default="v001")
-    parser.add_argument("--export-version", default="v001")
+    parser.add_argument("--review-version", default="v002")
+    parser.add_argument("--export-version", default="v002")
     parser.add_argument("--dry-run", action="store_true", help="Validate and summarize without writing.")
     parser.add_argument(
         "--approve-export",
@@ -492,22 +778,31 @@ def main() -> int:
     args = parser.parse_args()
     if not args.dry_run and not args.approve_export:
         parser.error("Actual export requires --approve-export after explicit human approval.")
+    if not VERSION_PATTERN.fullmatch(args.review_version):
+        parser.error("--review-version must look like v001 or v002.")
     if not VERSION_PATTERN.fullmatch(args.export_version):
-        parser.error("--export-version must look like v001.")
+        parser.error("--export-version must look like v001 or v002.")
 
     try:
         review_directory = version_directory(args.review_version)
         manifest_path = review_directory / "manifest.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Review manifest not found: {manifest_path}")
-        _config, class_names, records, annotations, issues = discover_dataset()
         review_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        review_scope = tuple(review_manifest.get("review_scope") or ())
+        if review_scope not in SUPPORTED_REVIEW_SCOPES:
+            raise ValueError(
+                f"Unsupported review_scope in {manifest_path}: {list(review_scope)}"
+            )
+
+        _config, class_names, records, annotations, issues = discover_dataset(
+            target_classes=review_scope
+        )
         if (
-            review_manifest.get("schema_version") != 1
+            review_manifest.get("schema_version") not in (1, 2)
             or review_manifest.get("review_version") != args.review_version
             or review_manifest.get("dataset_fingerprint") != dataset_fingerprint()
             or review_manifest.get("class_names") != class_names
-            or review_manifest.get("review_scope") != list(TARGET_CLASSES)
         ):
             raise ValueError("Review manifest is stale or does not match the current dataset.")
         if issues:
@@ -515,7 +810,16 @@ def main() -> int:
                 "Dataset preflight has issues; resolve them before export: "
                 + json.dumps(issues[:20], ensure_ascii=False)
             )
-        cases, pair_issues = build_duplicate_cases(records)
+
+        is_full_scope = review_scope == TARGET_CLASSES
+        dhash_threshold = int(
+            review_manifest.get("dhash_threshold", DEFAULT_DHASH_THRESHOLD)
+        )
+        cases, pair_issues = build_duplicate_cases(
+            records,
+            dhash_threshold=dhash_threshold,
+            include_hash_duplicates=is_full_scope,
+        )
         if pair_issues:
             raise ValueError(
                 "Duplicate pair preflight failed: "
@@ -523,28 +827,58 @@ def main() -> int:
             )
 
         annotation_event_path = review_directory / "annotation_decisions.jsonl"
+        added_event_path = added_sidecar_path(args.review_version)
         duplicate_event_path = duplicate_sidecar_path(args.review_version)
         annotation_events = latest_events(annotation_event_path, "annotation_id")
+        added_events = latest_events(added_event_path, "added_annotation_id")
         duplicate_events = latest_events(duplicate_event_path, "pair_id")
-        annotation_errors = validate_annotation_events(annotations, annotation_events)
-        assignments, split_errors = resolve_split_assignments(records, cases, duplicate_events)
-        if annotation_errors or split_errors:
-            problems = annotation_errors + split_errors
+
+        annotation_errors = validate_annotation_events(
+            annotations, annotation_events, class_names=class_names
+        )
+        added_errors = validate_added_annotation_events(
+            records, added_events, class_names=class_names, review_scope=review_scope
+        )
+        assignments, split_errors = resolve_split_assignments(
+            records, cases, duplicate_events
+        )
+        if annotation_errors or added_errors or split_errors:
+            problems = annotation_errors + added_errors + split_errors
             raise ValueError(
                 "Review is incomplete or inconsistent:\n" + "\n".join(problems[:50])
             )
 
-        planned = build_export_plan(records, class_names, annotation_events, assignments)
-        plan_errors = validate_export_plan(planned, class_names)
+        planned = build_export_plan(
+            records,
+            class_names,
+            annotation_events,
+            assignments,
+            review_scope=review_scope,
+            added_events=added_events,
+        )
+        plan_errors = validate_export_plan(
+            planned,
+            class_names,
+            duplicate_events=duplicate_events,
+            dhash_threshold=dhash_threshold if is_full_scope else None,
+        )
         if plan_errors:
             raise ValueError("Export validation failed:\n" + "\n".join(plan_errors[:50]))
 
-        report = summarize(planned, class_names, annotation_events, duplicate_events)
+        report = summarize(
+            planned,
+            class_names,
+            annotation_events,
+            duplicate_events,
+            review_scope=review_scope,
+            added_events=added_events,
+        )
         report.update({
-            "schema_version": 1,
+            "schema_version": 2 if is_full_scope else 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "review_version": args.review_version,
             "export_version": args.export_version,
+            "review_scope": list(review_scope),
             "source_dataset": relative_path(DATASET_ROOT),
             "class_names": class_names,
             "annotation_reviewed": len(annotations),

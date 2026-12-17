@@ -37,7 +37,9 @@ import { StatusLabel } from './StatusLabel';
 import {
   countDefectsByLabel,
   formatDefectDisplayName,
+  getDefectBoxGeometryMetrics,
   getUnlocalizedClassifierMessage,
+  summarizeDefectChecks,
 } from '../utils/defects';
 import { formatExperimentalMaterialPrediction } from '../utils/material';
 import { extractVideoFrames } from '../utils/videoFrameExtractor';
@@ -60,6 +62,26 @@ interface PendingWarningUpload {
   qualityMetrics: QualityMetrics;
   previewDataUrl: string | null;
   message: string;
+}
+
+interface RejectedBatchImage {
+  name: string;
+  file: File;
+  reasons: string[];
+  message: string;
+  qualityMetrics: QualityMetrics | null;
+  previewDataUrl: string | null;
+}
+
+interface RejectedVideoFrame {
+  label: string;
+  timestampSec: number;
+  filename: string;
+  blob: Blob;
+  reasons: string[];
+  qualityMetrics: QualityMetrics | null;
+  previewDataUrl: string | null;
+  qualityScore: number;
 }
 
 const DEFAULT_STAGE_PIPELINE: InspectionStageEvent[] = [
@@ -133,6 +155,7 @@ export function InspectView({
   const [readyProgress, setReadyProgress] = useState<number>(0);
   const [rejectionLog, setRejectionLog] = useState<string[]>([]);
   const [captureBanner, setCaptureBanner] = useState<string | null>(null);
+  const [captureFlash, setCaptureFlash] = useState(false);
   const [retakeTargetId, setRetakeTargetId] = useState<string | null>(null);
   const [processingQueueCount, setProcessingQueueCount] = useState<number>(0);
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
@@ -140,6 +163,9 @@ export function InspectView({
   // Upload & real-time scanning state
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [batchQualityRejections, setBatchQualityRejections] = useState<
+    RejectedBatchImage[]
+  >([]);
   const [severeOverrideAck, setSevereOverrideAck] = useState(false);
   const [activeUploadPreviewUrl, setActiveUploadPreviewUrl] = useState<
     string | null
@@ -157,8 +183,11 @@ export function InspectView({
     'localized' | 'original'
   >('localized');
   const [previewVariant, setPreviewVariant] = useState<
-    'localized' | 'enhanced' | 'original'
-  >('localized');
+    'visual' | 'localized' | 'enhanced' | 'original'
+  >('visual');
+  const [autoVisualMarkup, setAutoVisualMarkup] = useState(true);
+  const [visualInspecting, setVisualInspecting] = useState(false);
+  const [visualInspectError, setVisualInspectError] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{
     current: number;
     total: number;
@@ -169,6 +198,9 @@ export function InspectView({
   const [videoProcessing, setVideoProcessing] = useState(false);
   const [videoProgress, setVideoProgress] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoQualityRejections, setVideoQualityRejections] = useState<
+    RejectedVideoFrame[]
+  >([]);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
   const [videoFilename, setVideoFilename] = useState<string | null>(null);
 
@@ -205,6 +237,7 @@ export function InspectView({
   const lastCaptureAtRef = useRef<number>(0);
   const lastCapturedHashRef = useRef<string | null>(null);
   const capturingLockRef = useRef<boolean>(false);
+  const captureFlashTimerRef = useRef<number | null>(null);
 
   // Every camera start/stop receives a new ID.
   // This prevents an older getUserMedia request from replacing a newer stream.
@@ -212,13 +245,47 @@ export function InspectView({
 
   const speechSupported = voiceAssistant.isSupported();
 
-  // Keep lastCapturedHash synced with session's latest section.
+  const previousSessionIdRef = useRef<string | null>(session?.id ?? null);
+
+  // Keep lastCapturedHash synced with session's latest section, and prevent stale
+  // predictions from remaining visible across session switches, deletions, or reanalysis.
   useEffect(() => {
     if (session && session.sections.length > 0) {
       lastCapturedHashRef.current =
         session.sections[session.sections.length - 1].dhash;
     } else {
       lastCapturedHashRef.current = null;
+    }
+
+    const nextId = session?.id ?? null;
+    const prevId = previousSessionIdRef.current;
+    previousSessionIdRef.current = nextId;
+
+    if ((prevId !== null && prevId !== nextId) || nextId === null) {
+      setLastInspectedSection(null);
+      setLastCameraSection(null);
+      setPendingWarningUpload(null);
+      setBatchQualityRejections([]);
+      setVideoQualityRejections([]);
+      setVideoError(null);
+      setVisualInspectError(null);
+      setUploadError(null);
+      setRetakeTargetId(null);
+      setActiveUploadFilename(null);
+      setActiveUploadPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+
+    if (session) {
+      setLastInspectedSection((prev) =>
+        prev ? session.sections.find((s) => s.id === prev.id) ?? null : null
+      );
+      setLastCameraSection((prev) =>
+        prev ? session.sections.find((s) => s.id === prev.id) ?? null : null
+      );
     }
   }, [session]);
 
@@ -252,6 +319,9 @@ export function InspectView({
 
   useEffect(() => {
     return () => {
+      if (captureFlashTimerRef.current !== null) {
+        window.clearTimeout(captureFlashTimerRef.current);
+      }
       stopCamera();
     };
   }, [stopCamera]);
@@ -445,6 +515,7 @@ export function InspectView({
       options: {
         filename?: string;
         forceConfirm?: boolean;
+        allowSevereOverride?: boolean;
         skipDuplicateCheck?: boolean;
         replaceSectionId?: string | null;
       } = {}
@@ -460,7 +531,9 @@ export function InspectView({
 
         if (options.forceConfirm) {
           form.append('forceConfirm', 'true');
-          form.append('allowSevereOverride', 'true');
+          if (options.allowSevereOverride) {
+            form.append('allowSevereOverride', 'true');
+          }
         }
 
         if (options.skipDuplicateCheck) {
@@ -632,11 +705,20 @@ export function InspectView({
           throw new Error('Could not create an image from the camera frame.');
         }
 
+        setCaptureFlash(true);
+        if (captureFlashTimerRef.current !== null) {
+          window.clearTimeout(captureFlashTimerRef.current);
+        }
+        captureFlashTimerRef.current = window.setTimeout(() => {
+          setCaptureFlash(false);
+        }, 320);
+
         // Await the upload so the capture lock remains active until the
         // current capture has finished processing.
         await submitCapturedBlob(blob, 'webcam', {
           filename: `webcam_roi_${Date.now()}.jpg`,
           forceConfirm: manual,
+          allowSevereOverride: false,
           skipDuplicateCheck: manual || Boolean(retakeTargetId),
           replaceSectionId: retakeTargetId,
         });
@@ -781,6 +863,40 @@ export function InspectView({
     });
   }, []);
 
+  const runVisualInspectForSection = useCallback(
+    async (sessionId: string, sec: SectionRecord): Promise<SectionRecord | null> => {
+      setVisualInspecting(true);
+      setVisualInspectError(null);
+      try {
+        const res = await apiFetch(
+          `/api/sessions/${sessionId}/sections/${sec.id}/visual-inspect`,
+          { method: 'POST' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.section || !data.session) {
+          throw new Error(
+            data.error || data.message || `Visual defect markup failed (HTTP ${res.status}).`
+          );
+        }
+        const updatedSec = data.section as SectionRecord;
+        setLastInspectedSection(updatedSec);
+        if (updatedSec.visualInspection?.annotatedImageUrl) {
+          setPreviewVariant('visual');
+        }
+        onSessionUpdated(data.session as InspectionSession);
+        return updatedSec;
+      } catch (err) {
+        setVisualInspectError(
+          err instanceof Error ? err.message : 'Visual defect markup failed.'
+        );
+        return null;
+      } finally {
+        setVisualInspecting(false);
+      }
+    },
+    [onSessionUpdated]
+  );
+
   const handleFileUpload = async (
     file: File,
     forceConfirm = false,
@@ -788,6 +904,7 @@ export function InspectView({
     allowSevereOverride = false
   ) => {
     setUploadError(null);
+    setVisualInspectError(null);
 
     const validTypes = [
       'image/jpeg',
@@ -968,6 +1085,10 @@ export function InspectView({
           setCaptureBanner(
             `Uploaded image inspected as Section #${sec.sectionIndex} (${sec.status}${enhNote}).`
           );
+
+          if (autoVisualMarkup) {
+            void runVisualInspectForSection(activeSess.id, sec);
+          }
         } else if (eventName === 'error') {
           throw new Error(
             payload.error || 'Server inspection failed.'
@@ -1026,11 +1147,14 @@ export function InspectView({
     }
 
     setUploadError(null);
+    setBatchQualityRejections([]);
     setPendingWarningUpload(null);
+    setLastInspectedSection(null);
     setUploading(true);
 
     let completed = 0;
     const errors: string[] = [];
+    const qualityFailures: RejectedBatchImage[] = [];
 
     try {
       const activeSess = await ensureActiveSession();
@@ -1066,8 +1190,9 @@ export function InspectView({
         const form = new FormData();
         form.append('image', file);
         form.append('source', 'upload');
+        // Allow analyzable minor lighting warnings with warning metadata,
+        // while keeping the server's severe quality gate strictly active.
         form.append('forceConfirm', 'true');
-        form.append('allowSevereOverride', 'true');
         form.append('skipDuplicateCheck', 'true');
 
         const res = await apiFetch(`/api/sessions/${activeSess.id}/sections`, {
@@ -1075,6 +1200,24 @@ export function InspectView({
           body: form,
         });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 422 && data.status === 'Poor Image Quality') {
+          const reasons = Array.isArray(data.reasons)
+            ? (data.reasons as string[])
+            : [data.message || 'Unacceptable image quality for defect inspection.'];
+          qualityFailures.push({
+            name: file.name,
+            file,
+            reasons,
+            message: data.message || 'Capture or upload a clearer photo.',
+            qualityMetrics: (data.qualityMetrics as QualityMetrics) ?? null,
+            previewDataUrl: typeof data.previewDataUrl === 'string' ? data.previewDataUrl : null,
+          });
+          setRejectionLog((prev) => [
+            `${new Date().toLocaleTimeString()} · ${file.name} rejected (Poor Image Quality): ${reasons.join(' ')}`,
+            ...prev.slice(0, 6),
+          ]);
+          continue;
+        }
         if (!res.ok || !data.section || !data.session) {
           errors.push(`${file.name}: ${data.error || data.message || 'inspection failed'}`);
           continue;
@@ -1089,11 +1232,20 @@ export function InspectView({
               : 'original'
         );
         onSessionUpdated(data.session as InspectionSession);
+        if (autoVisualMarkup) {
+          await runVisualInspectForSection(activeSess.id, sec);
+        }
         completed++;
       }
 
+      if (qualityFailures.length > 0) {
+        setBatchQualityRejections(qualityFailures);
+      }
+
       setCaptureBanner(
-        `Batch inspection finished: ${completed} of ${files.length} image(s) analyzed in this session.`
+        qualityFailures.length > 0
+          ? `Batch inspection finished: ${completed} of ${files.length} image(s) analyzed; ${qualityFailures.length} rejected at the Quality Gate.`
+          : `Batch inspection finished: ${completed} of ${files.length} image(s) analyzed in this session.`
       );
       if (errors.length > 0) {
         setUploadError(`Some files were skipped: ${errors.join('; ')}`);
@@ -1106,8 +1258,73 @@ export function InspectView({
     }
   };
 
+  const handleOverrideBatchRejections = async () => {
+    if (batchQualityRejections.length === 0) return;
+    const targets = [...batchQualityRejections];
+    setUploading(true);
+    setUploadError(null);
+    let completed = 0;
+    const errors: string[] = [];
+
+    try {
+      const activeSess = await ensureActiveSession();
+      for (let i = 0; i < targets.length; i++) {
+        const item = targets[i];
+        setBatchProgress({
+          current: i + 1,
+          total: targets.length,
+          currentName: item.name,
+        });
+        const form = new FormData();
+        form.append('image', item.file);
+        form.append('source', 'upload');
+        form.append('forceConfirm', 'true');
+        form.append('allowSevereOverride', 'true');
+        form.append('skipDuplicateCheck', 'true');
+
+        const res = await apiFetch(`/api/sessions/${activeSess.id}/sections`, {
+          method: 'POST',
+          body: form,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.section || !data.session) {
+          errors.push(`${item.name}: ${data.error || data.message || 'override inspection failed'}`);
+          continue;
+        }
+        const sec = data.section as SectionRecord;
+        setLastInspectedSection(sec);
+        setPreviewVariant(
+          sec.annotatedImageUrl
+            ? 'localized'
+            : sec.enhancedImageUrl
+              ? 'enhanced'
+              : 'original'
+        );
+        onSessionUpdated(data.session as InspectionSession);
+        if (autoVisualMarkup) {
+          await runVisualInspectForSection(activeSess.id, sec);
+        }
+        completed++;
+      }
+      setBatchQualityRejections([]);
+      setCaptureBanner(
+        `Analyzed ${completed} image(s) with severe quality warnings recorded.`
+      );
+      if (errors.length > 0) {
+        setUploadError(`Some files failed: ${errors.join('; ')}`);
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Override inspection failed.');
+    } finally {
+      setBatchProgress(null);
+      setUploading(false);
+    }
+  };
+
   const handleVideoUpload = async (file: File) => {
     setVideoError(null);
+    setVideoQualityRejections([]);
+    setLastInspectedSection(null);
     const ext = file.name.toLowerCase();
     const isVideoType =
       file.type.startsWith('video/') ||
@@ -1141,14 +1358,108 @@ export function InspectView({
 
       const activeSess = await ensureActiveSession();
       let analyzedCount = 0;
+      const rejectedFrames: RejectedVideoFrame[] = [];
 
       for (let i = 0; i < frames.length; i++) {
         const frame = frames[i];
+        const frameFilename = `${file.name}_t${frame.timestampSec.toFixed(1)}s.jpg`;
         setVideoProgress(
           `Scanning frame ${i + 1} of ${frames.length} (${frame.timestampSec.toFixed(1)}s)...`
         );
         const form = new FormData();
-        form.append('image', frame.blob, `${file.name}_t${frame.timestampSec.toFixed(1)}s.jpg`);
+        form.append('image', frame.blob, frameFilename);
+        form.append('source', 'upload');
+        // Enforce severe quality gate on extracted frames so blurry/dark frames
+        // are flagged rather than silently treated as normal quality.
+        form.append('forceConfirm', 'true');
+        form.append('skipDuplicateCheck', 'true');
+
+        const res = await apiFetch(`/api/sessions/${activeSess.id}/sections`, {
+          method: 'POST',
+          body: form,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 422 && data.status === 'Poor Image Quality') {
+          const reasons = Array.isArray(data.reasons)
+            ? (data.reasons as string[])
+            : [data.message || 'Unacceptable frame quality.'];
+          const qm = (data.qualityMetrics as QualityMetrics) ?? null;
+          const qualityScore =
+            (qm?.lightingUniformity ?? 0) * 100 +
+            Math.min(qm?.sharpness ?? 0, 200) * 0.25;
+          rejectedFrames.push({
+            label: `Frame at ${frame.timestampSec.toFixed(1)}s`,
+            timestampSec: frame.timestampSec,
+            filename: frameFilename,
+            blob: frame.blob,
+            reasons,
+            qualityMetrics: qm,
+            previewDataUrl: typeof data.previewDataUrl === 'string' ? data.previewDataUrl : null,
+            qualityScore,
+          });
+          continue;
+        }
+        if (res.ok && data.session && data.section) {
+          const sec = data.section as SectionRecord;
+          onSessionUpdated(data.session as InspectionSession);
+          setLastInspectedSection(sec);
+          if (autoVisualMarkup) {
+            await runVisualInspectForSection(activeSess.id, sec);
+          }
+          analyzedCount++;
+        }
+      }
+
+      if (rejectedFrames.length > 0) {
+        setVideoQualityRejections(rejectedFrames);
+      }
+
+      if (analyzedCount === 0) {
+        if (rejectedFrames.length > 0) {
+          setVideoProgress(null);
+          setVideoError(
+            'All sampled video frames failed strict lighting/quality checks. Review the best frame and cloth color below, or click "Inspect Best Frame Anyway" to run material and defect detection with quality warnings recorded.'
+          );
+          return;
+        }
+        throw new Error('Video frames could not be analyzed by the inspection server.');
+      }
+
+      setVideoProgress(
+        rejectedFrames.length > 0
+          ? `Completed: ${analyzedCount} frame(s) analyzed; ${rejectedFrames.length} skipped due to poor image quality.`
+          : `Completed: ${analyzedCount} distinct video frame(s) analyzed from ${file.name}.`
+      );
+      setCaptureBanner(
+        `Video inspection complete: ${analyzedCount} frame(s) from ${file.name} analyzed and summarized below.`
+      );
+    } catch (err) {
+      setVideoError(err instanceof Error ? err.message : 'Video inspection failed.');
+      setVideoProgress(null);
+    } finally {
+      for (const u of extractedUrls) URL.revokeObjectURL(u);
+      setVideoProcessing(false);
+    }
+  };
+
+  const handleOverrideVideoFrames = async (selection: 'best' | 'all') => {
+    if (videoQualityRejections.length === 0) return;
+    const sorted = [...videoQualityRejections].sort((a, b) => b.qualityScore - a.qualityScore);
+    const targets = selection === 'best' ? [sorted[0]] : videoQualityRejections;
+
+    setVideoProcessing(true);
+    setVideoError(null);
+    let analyzedCount = 0;
+
+    try {
+      const activeSess = await ensureActiveSession();
+      for (let i = 0; i < targets.length; i++) {
+        const item = targets[i];
+        setVideoProgress(
+          `Running inspection with quality warning on ${item.label} (${i + 1}/${targets.length})...`
+        );
+        const form = new FormData();
+        form.append('image', item.blob, item.filename);
         form.append('source', 'upload');
         form.append('forceConfirm', 'true');
         form.append('allowSevereOverride', 'true');
@@ -1160,27 +1471,36 @@ export function InspectView({
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.session && data.section) {
+          const sec = data.section as SectionRecord;
           onSessionUpdated(data.session as InspectionSession);
-          setLastInspectedSection(data.section as SectionRecord);
+          setLastInspectedSection(sec);
+          if (autoVisualMarkup) {
+            await runVisualInspectForSection(activeSess.id, sec);
+          }
           analyzedCount++;
         }
       }
 
       if (analyzedCount === 0) {
-        throw new Error('Video frames could not be analyzed by the inspection server.');
+        throw new Error('Could not complete override inspection on the selected video frame(s).');
+      }
+
+      if (selection === 'all') {
+        setVideoQualityRejections([]);
+      } else {
+        setVideoQualityRejections((prev) => prev.filter((item) => item.label !== targets[0].label));
       }
 
       setVideoProgress(
-        `Completed: ${analyzedCount} distinct video frame(s) analyzed from ${file.name}.`
+        `Analyzed ${analyzedCount} video frame(s) with severe quality warnings recorded.`
       );
       setCaptureBanner(
-        `Video inspection complete: ${analyzedCount} frame(s) from ${file.name} analyzed and summarized below.`
+        `Analyzed ${analyzedCount} video frame(s) under quality override — review quality warnings alongside results.`
       );
     } catch (err) {
-      setVideoError(err instanceof Error ? err.message : 'Video inspection failed.');
+      setVideoError(err instanceof Error ? err.message : 'Video override inspection failed.');
       setVideoProgress(null);
     } finally {
-      for (const u of extractedUrls) URL.revokeObjectURL(u);
       setVideoProcessing(false);
     }
   };
@@ -1208,6 +1528,8 @@ export function InspectView({
 
       const updated = (await res.json()) as InspectionSession;
       onSessionUpdated(updated);
+      setLastInspectedSection((prev) => (prev?.id === sectionId ? null : prev));
+      setLastCameraSection((prev) => (prev?.id === sectionId ? null : prev));
       setCaptureBanner('Section deleted successfully.');
     } catch (err) {
       const message =
@@ -1543,12 +1865,19 @@ export function InspectView({
                     <div className="absolute -top-6 left-0 px-2 py-0.5 rounded bg-slate-950/85 text-[11px] font-mono text-white whitespace-nowrap">
                       ROI ·{' '}
                       {liveMetrics?.roiStatus === 'ready'
-                        ? 'READY (GREEN)'
+                        ? 'ACCEPTABLE (GREEN)'
                         : liveMetrics?.roiStatus === 'unacceptable'
-                          ? 'UNACCEPTABLE (RED)'
-                          : 'ADJUSTING (YELLOW)'}
+                          ? 'REPOSITION / QUALITY ISSUE (RED)'
+                          : 'ADJUSTING (AMBER)'}
                     </div>
                   </div>
+
+                  {captureFlash && (
+                    <div
+                      aria-hidden="true"
+                      className="animate-capture-flash pointer-events-none absolute inset-0 bg-white/80 z-10"
+                    />
+                  )}
 
                   {/* Top-Right Resolution & Init Timing */}
                   <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-slate-950/80 text-[11px] font-mono tabular-nums text-slate-200">
@@ -1739,6 +2068,25 @@ export function InspectView({
                   </div>
 
                   <div className="md:col-span-6 space-y-3 text-xs">
+                    {lastCameraSection.qualityMetrics.fabricColor && (
+                      <div className="p-2.5 rounded bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[11px] text-slate-500">Estimated Cloth Color</div>
+                          <div className="mt-0.5 font-medium text-slate-900">
+                            {lastCameraSection.qualityMetrics.fabricColor.name}{' '}
+                            <span className="font-mono text-[11px] text-slate-500">
+                              ({lastCameraSection.qualityMetrics.fabricColor.hex})
+                            </span>
+                          </div>
+                        </div>
+                        <span
+                          className="w-6 h-6 rounded border border-slate-300 shrink-0"
+                          style={{ backgroundColor: lastCameraSection.qualityMetrics.fabricColor.hex }}
+                          title={lastCameraSection.qualityMetrics.fabricColor.lightingNote}
+                        />
+                      </div>
+                    )}
+
                     <div className="p-2.5 rounded bg-slate-50 border border-slate-200">
                       <div className="text-[11px] text-slate-500">Material Classification</div>
                       <div className="mt-0.5 font-medium text-slate-900">
@@ -1797,13 +2145,23 @@ export function InspectView({
                       </div>
                       {lastCameraSection.defectBoxes.length > 0 ? (
                         <>
-                          <div className="space-y-1 pt-1">
-                            {lastCameraSection.defectBoxes.map((box, idx) => (
-                              <div key={idx} className="font-mono text-[11px] text-slate-700">
-                                #{box.regionNumber || idx + 1} {formatDefectDisplayName(box.label)} ·{' '}
-                                {box.locationDescription} ({(box.confidence * 100).toFixed(1)}%)
-                              </div>
-                            ))}
+                          <div className="space-y-1.5 pt-1">
+                            {lastCameraSection.defectBoxes.map((box, idx) => {
+                              const m = getDefectBoxGeometryMetrics(
+                                box,
+                                lastCameraSection.qualityMetrics.resolution
+                              );
+                              return (
+                                <div key={idx} className="font-mono text-[11px] text-slate-700 space-y-0.5 p-2 rounded bg-white border border-slate-200">
+                                  <div className="font-semibold text-slate-900">
+                                    #{box.regionNumber || idx + 1} · Class: {formatDefectDisplayName(box.label)} ({box.label}) · Confidence: {(box.confidence * 100).toFixed(1)}%
+                                  </div>
+                                  <div className="text-[10px] text-slate-600">
+                                    Top: {m.topPct}%{m.topPx !== null ? ` (${m.topPx}px)` : ''} · Left: {m.leftPct}%{m.leftPx !== null ? ` (${m.leftPx}px)` : ''} · Width: {m.widthPct}%{m.widthPx !== null ? ` (${m.widthPx}px)` : ''} · Height: {m.heightPct}%{m.heightPx !== null ? ` (${m.heightPx}px)` : ''}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         </>
                       ) : (
@@ -2040,6 +2398,24 @@ export function InspectView({
             />
           </label>
 
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50/70 border border-blue-200 text-xs">
+            <label className="inline-flex items-center gap-2 text-blue-950 cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                checked={autoVisualMarkup}
+                onChange={(e) => setAutoVisualMarkup(e.target.checked)}
+                className="rounded border-blue-400"
+              />
+              Auto-run Visual AI Defect Markup (circles &amp; labels Stains, Holes, Broken Threads, and Oil Spots on uploaded images)
+            </label>
+            {visualInspecting && (
+              <span className="inline-flex items-center gap-1.5 text-blue-700 font-mono text-[11px]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Inspecting defects &amp; drawing marks...
+              </span>
+            )}
+          </div>
+
           {/* Live Image Inspection Stage with Scanning Overlay */}
           {activeUploadPreviewUrl &&
             (uploading || lastInspectedSection) &&
@@ -2069,10 +2445,31 @@ export function InspectView({
                   </div>
 
                   {lastInspectedSection && !uploading && (
-                    <StatusLabel
-                      status={lastInspectedSection.status}
-                      defectBoxCount={lastInspectedSection.defectBoxes.length}
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {lastInspectedSection.visualInspection && (
+                        <span
+                          className={`inline-flex items-center px-2.5 py-1 rounded text-xs font-semibold border ${
+                            lastInspectedSection.visualInspection.findings.length > 0
+                              ? 'bg-red-50 text-red-900 border-red-200'
+                              : 'bg-blue-50 text-blue-900 border-blue-200'
+                          }`}
+                        >
+                          {lastInspectedSection.visualInspection.findings.length > 0
+                            ? `Visual AI: ${Array.from(
+                                new Set(
+                                  lastInspectedSection.visualInspection.findings.map(
+                                    (f) => f.displayName
+                                  )
+                                )
+                              ).join(', ')} Circled`
+                            : 'Visual AI: No 4-Class Defects Spotted'}
+                        </span>
+                      )}
+                      <StatusLabel
+                        status={lastInspectedSection.status}
+                        defectBoxCount={lastInspectedSection.defectBoxes.length}
+                      />
+                    </div>
                   )}
                 </div>
 
@@ -2081,9 +2478,23 @@ export function InspectView({
                   <div className="lg:col-span-7 flex flex-col space-y-2">
                     {!uploading &&
                       lastInspectedSection &&
-                      (lastInspectedSection.enhancedImageUrl ||
+                      (lastInspectedSection.visualInspection?.annotatedImageUrl ||
+                        lastInspectedSection.enhancedImageUrl ||
                         lastInspectedSection.annotatedImageUrl) && (
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {lastInspectedSection.visualInspection?.annotatedImageUrl && (
+                            <button
+                              onClick={() => setPreviewVariant('visual')}
+                              className={`px-2.5 py-1 rounded border font-medium ${
+                                previewVariant === 'visual'
+                                  ? 'bg-blue-700 text-white border-blue-700'
+                                  : 'bg-white text-slate-700 border-slate-300'
+                              }`}
+                            >
+                              Circled AI Defect Markup
+                            </button>
+                          )}
+
                           {lastInspectedSection.annotatedImageUrl && (
                             <button
                               onClick={() =>
@@ -2095,7 +2506,7 @@ export function InspectView({
                                   : 'bg-white text-slate-700 border-slate-300'
                               }`}
                             >
-                              Defect-Localized
+                              ONNX Defect-Localized
                             </button>
                           )}
 
@@ -2124,13 +2535,20 @@ export function InspectView({
                           >
                             Original Uploaded Image (unchanged)
                           </button>
-                          {lastInspectedSection.annotatedImageUrl && (
+                          {(lastInspectedSection.visualInspection?.annotatedImageUrl ||
+                            lastInspectedSection.annotatedImageUrl) && (
                             <a
-                              href={lastInspectedSection.annotatedImageUrl}
-                              download={`${session?.id || 'inspection'}-section-${lastInspectedSection.sectionIndex}-annotated.png`}
+                              href={
+                                (previewVariant === 'visual' &&
+                                  lastInspectedSection.visualInspection?.annotatedImageUrl) ||
+                                lastInspectedSection.annotatedImageUrl ||
+                                lastInspectedSection.visualInspection?.annotatedImageUrl ||
+                                '#'
+                              }
+                              download={`${session?.id || 'inspection'}-section-${lastInspectedSection.sectionIndex}-marked.png`}
                               className="px-2.5 py-1 rounded border border-blue-200 bg-blue-50 text-blue-800 font-medium hover:bg-blue-100"
                             >
-                              Download annotated photo
+                              Download marked photo
                             </a>
                           )}
                         </div>
@@ -2140,14 +2558,19 @@ export function InspectView({
                       <img
                         src={
                           !uploading && lastInspectedSection
-                            ? previewVariant === 'localized' &&
-                              lastInspectedSection.annotatedImageUrl
-                              ? lastInspectedSection.annotatedImageUrl
-                              : previewVariant === 'enhanced' &&
-                                  lastInspectedSection.enhancedImageUrl
-                                ? lastInspectedSection.enhancedImageUrl
-                                : lastInspectedSection.originalImageUrl ||
-                                  activeUploadPreviewUrl
+                            ? previewVariant === 'visual' &&
+                              lastInspectedSection.visualInspection?.annotatedImageUrl
+                              ? lastInspectedSection.visualInspection.annotatedImageUrl
+                              : previewVariant === 'localized' &&
+                                  lastInspectedSection.annotatedImageUrl
+                                ? lastInspectedSection.annotatedImageUrl
+                                : previewVariant === 'enhanced' &&
+                                    lastInspectedSection.enhancedImageUrl
+                                  ? lastInspectedSection.enhancedImageUrl
+                                  : lastInspectedSection.visualInspection?.annotatedImageUrl ||
+                                    lastInspectedSection.annotatedImageUrl ||
+                                    lastInspectedSection.originalImageUrl ||
+                                    activeUploadPreviewUrl
                             : activeUploadPreviewUrl
                         }
                         alt={
@@ -2262,6 +2685,32 @@ export function InspectView({
 
                     {!uploading && lastInspectedSection && (
                       <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+                        {lastInspectedSection.qualityMetrics.fabricColor && (
+                          <div className="flex items-center justify-between gap-3 p-2.5 rounded bg-slate-50 border border-slate-200">
+                            <div>
+                              <div className="text-slate-500 text-[11px]">
+                                Estimated Cloth Color
+                              </div>
+                              <div className="font-medium text-slate-900 mt-0.5">
+                                {lastInspectedSection.qualityMetrics.fabricColor.name}{' '}
+                                <span className="font-mono text-[11px] text-slate-500">
+                                  ({lastInspectedSection.qualityMetrics.fabricColor.hex})
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                {lastInspectedSection.qualityMetrics.fabricColor.lightingNote}
+                              </div>
+                            </div>
+                            <span
+                              className="w-7 h-7 rounded-md border border-slate-300 shrink-0"
+                              style={{
+                                backgroundColor:
+                                  lastInspectedSection.qualityMetrics.fabricColor.hex,
+                              }}
+                            />
+                          </div>
+                        )}
+
                         <div className="grid grid-cols-2 gap-2.5">
                           <div>
                             <div className="text-slate-500 text-[11px]">
@@ -2282,81 +2731,246 @@ export function InspectView({
 
                           <div>
                             <div className="text-slate-500 text-[11px]">
-                              Defect Classification
+                              Visual AI Primary Defect Result
                             </div>
 
                             <div className="font-medium text-slate-900 mt-0.5">
-                              {lastInspectedSection.defectCategory
-                                ? `${
-                                    formatDefectDisplayName(
-                                      lastInspectedSection.defectCategory
-                                    )
-                                  } (${(
-                                    (lastInspectedSection.confidence || 0) *
-                                    100
-                                  ).toFixed(1)}%)`
-                                : lastInspectedSection.status}
+                              {visualInspecting && !lastInspectedSection.visualInspection
+                                ? 'Scanning photo...'
+                                : lastInspectedSection.visualInspection
+                                  ? lastInspectedSection.visualInspection.findings.length > 0
+                                    ? Array.from(
+                                        new Set(
+                                          lastInspectedSection.visualInspection.findings.map(
+                                            (f) => f.displayName
+                                          )
+                                        )
+                                      ).join(' · ')
+                                    : 'No Stains, Holes, Broken Threads, or Oil Spots spotted'
+                                  : lastInspectedSection.defectCategory
+                                    ? `${formatDefectDisplayName(
+                                        lastInspectedSection.defectCategory
+                                      )} (${(
+                                        (lastInspectedSection.confidence || 0) * 100
+                                      ).toFixed(1)}% ONNX cue)`
+                                    : lastInspectedSection.status}
                             </div>
                           </div>
                         </div>
 
-                        {lastInspectedSection.classProbabilities.length >
-                          0 && (
-                          <div className="space-y-1 border-t border-slate-100 pt-2">
-                            <div className="font-medium text-slate-800">
-                              Defect Class Probabilities (Real Model Output)
+                        <div className="border-t border-slate-100 pt-2 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-semibold text-slate-900">
+                              Visual AI Defect Markup (Stains · Holes · Broken Threads · Oil Spots)
                             </div>
-
-                            <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-600">
-                              {lastInspectedSection.classProbabilities
-                                .slice(0, 6)
-                                .map((probability) => (
-                                  <div
-                                    key={probability.label}
-                                    className="flex justify-between"
-                                  >
-                                    <span className="truncate">
-                                      {formatDefectDisplayName(
-                                        probability.label
-                                      )}
-                                    </span>
-
-                                    <span className="tabular-nums">
-                                      {(
-                                        probability.probability * 100
-                                      ).toFixed(1)}
-                                      %
-                                    </span>
-                                  </div>
-                                ))}
-                            </div>
+                            {session && (
+                              <button
+                                onClick={() =>
+                                  void runVisualInspectForSection(
+                                    session.id,
+                                    lastInspectedSection
+                                  )
+                                }
+                                disabled={visualInspecting}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-200 bg-blue-50 text-blue-800 font-medium hover:bg-blue-100 disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-3 h-3 ${visualInspecting ? 'animate-spin' : ''}`}
+                                />
+                                {visualInspecting
+                                  ? 'Inspecting...'
+                                  : lastInspectedSection.visualInspection
+                                    ? 'Re-run Visual Markup'
+                                    : 'Mark Defects on Image'}
+                              </button>
+                            )}
                           </div>
-                        )}
 
-                        {getUnlocalizedClassifierMessage(
-                          lastInspectedSection.defectCategory,
-                          lastInspectedSection.confidence,
-                          lastInspectedSection.defectBoxes
-                        ) && (
-                          <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
-                            {getUnlocalizedClassifierMessage(
+                          {visualInspectError && (
+                            <div className="p-2 rounded bg-red-50 border border-red-200 text-[11px] text-red-800">
+                              {visualInspectError}
+                            </div>
+                          )}
+
+                          {visualInspecting && !lastInspectedSection.visualInspection && (
+                            <div className="p-2.5 rounded bg-blue-50 border border-blue-200 text-[11px] text-blue-900 flex items-center gap-2">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              Inspecting uploaded fabric photo for Stains, Holes, Broken Threads, and Oil Spots...
+                            </div>
+                          )}
+
+                          {lastInspectedSection.visualInspection && (
+                            <div className="space-y-2">
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                {(
+                                  [
+                                    { key: 'stain', title: 'Stains' },
+                                    { key: 'hole', title: 'Holes' },
+                                    { key: 'broken_end', title: 'Broken Threads' },
+                                    { key: 'oil_spot', title: 'Oil Spots' },
+                                  ] as const
+                                ).map((cat) => {
+                                  const count = lastInspectedSection.visualInspection!.findings.filter(
+                                    (f) => f.label === cat.key
+                                  ).length;
+                                  return (
+                                    <div
+                                      key={cat.key}
+                                      className={`p-2 rounded border ${
+                                        count > 0
+                                          ? 'bg-red-50 border-red-200 text-red-950'
+                                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                                      }`}
+                                    >
+                                      <div className="font-semibold text-[11px]">{cat.title}</div>
+                                      <div className="text-[10px] font-mono mt-0.5">
+                                        {count > 0 ? `${count} circled` : 'None spotted'}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="p-2.5 rounded bg-slate-50 border border-slate-200 text-[11px] text-slate-800 space-y-1">
+                                <div>
+                                  <span className="font-semibold">Visual Summary:</span>{' '}
+                                  {lastInspectedSection.visualInspection.summary}
+                                </div>
+                                {lastInspectedSection.visualInspection.materialAssessment && (
+                                  <div>
+                                    <span className="font-semibold">Visual Material Note:</span>{' '}
+                                    {lastInspectedSection.visualInspection.materialAssessment}
+                                  </div>
+                                )}
+                                {lastInspectedSection.visualInspection.modelDiagnosticNote && (
+                                  <div className="text-slate-600">
+                                    <span className="font-semibold">Model Diagnostic:</span>{' '}
+                                    {lastInspectedSection.visualInspection.modelDiagnosticNote}
+                                  </div>
+                                )}
+                              </div>
+
+                              {lastInspectedSection.visualInspection.findings.map((finding) => (
+                                <div
+                                  key={finding.regionNumber}
+                                  className="p-2 rounded bg-blue-50/50 border border-blue-200 text-[11px] space-y-0.5"
+                                >
+                                  <div className="font-semibold text-slate-900">
+                                    #{finding.regionNumber} · {finding.displayName} (
+                                    {Math.round(finding.confidence * 100)}%)
+                                  </div>
+                                  <div className="text-slate-700">{finding.reason}</div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="border-t border-slate-200 pt-2.5 space-y-2 rounded-md bg-slate-50/80 p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[11px] text-slate-700">
+                              Local ONNX 3-Class Model Status (
+                              {lastInspectedSection.localizationMode === 'pending'
+                                ? 'Localizer Pending'
+                                : lastInspectedSection.status}
+                              )
+                            </span>
+                            {lastInspectedSection.defectCategory && (
+                              <span className="font-mono text-[10px] text-slate-600">
+                                Classifier cue: {formatDefectDisplayName(lastInspectedSection.defectCategory)} (
+                                {((lastInspectedSection.confidence || 0) * 100).toFixed(1)}%)
+                              </span>
+                            )}
+                          </div>
+
+                          {lastInspectedSection.visualInspection &&
+                            lastInspectedSection.defectCategory === 'oil_spot' &&
+                            !lastInspectedSection.visualInspection.findings.some(
+                              (f) => f.label === 'oil_spot'
+                            ) && (
+                              <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                                Shadow vs. Oil Spot Check: The whole-image ONNX classifier guessed Oil Spot (often triggered by cloth crease/fold shadows), whereas Visual AI confirmed no Oil Spot on this fabric.
+                              </div>
+                            )}
+
+                          {(!lastInspectedSection.visualInspection ||
+                            lastInspectedSection.defectBoxes.length > 0) && (
+                            <div className="grid grid-cols-3 gap-2">
+                              {summarizeDefectChecks(
+                                lastInspectedSection,
+                                settings.confidenceThreshold
+                              ).map((item) => (
+                                <div
+                                  key={item.label}
+                                  className={`p-2 rounded border ${
+                                    item.flagged
+                                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                                      : 'bg-white border-slate-200 text-slate-600'
+                                  }`}
+                                >
+                                  <div className="font-semibold text-[11px]">
+                                    {item.displayName}
+                                  </div>
+                                  <div className="text-[10px] mt-0.5">{item.statusText}</div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {lastInspectedSection.classProbabilities.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-medium text-slate-700 text-[11px]">
+                                ONNX Whole-Image Probabilities (Not Location-Verified)
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-600">
+                                {lastInspectedSection.classProbabilities
+                                  .slice(0, 6)
+                                  .map((probability) => (
+                                    <div
+                                      key={probability.label}
+                                      className="flex justify-between"
+                                    >
+                                      <span className="truncate">
+                                        {formatDefectDisplayName(probability.label)}
+                                      </span>
+
+                                      <span className="tabular-nums">
+                                        {(probability.probability * 100).toFixed(1)}%
+                                      </span>
+                                    </div>
+                                  ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {!lastInspectedSection.visualInspection &&
+                            getUnlocalizedClassifierMessage(
                               lastInspectedSection.defectCategory,
                               lastInspectedSection.confidence,
                               lastInspectedSection.defectBoxes
+                            ) && (
+                              <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                                {getUnlocalizedClassifierMessage(
+                                  lastInspectedSection.defectCategory,
+                                  lastInspectedSection.confidence,
+                                  lastInspectedSection.defectBoxes
+                                )}
+                              </div>
                             )}
-                          </div>
-                        )}
 
-                        <div className="border-t border-slate-100 pt-2 text-[10px] text-slate-500">
-                          Localized counts: {countDefectsByLabel(lastInspectedSection.defectBoxes, true)
-                            .map(({ label, count }) => `${formatDefectDisplayName(label)}: ${count}`)
-                            .join(' · ')}
+                          <div className="text-[10px] text-slate-500">
+                            ONNX localized counts:{' '}
+                            {countDefectsByLabel(lastInspectedSection.defectBoxes, true)
+                              .map(({ label, count }) => `${formatDefectDisplayName(label)}: ${count}`)
+                              .join(' · ')}
+                          </div>
                         </div>
 
                         {lastInspectedSection.defectBoxes.length > 0 ? (
                           <div className="space-y-1 border-t border-slate-100 pt-2">
                             <div className="font-medium text-slate-800">
-                              AI Localization Candidates (
+                              ONNX Localization Candidates (
                               {lastInspectedSection.defectBoxes.length})
                             </div>
                             <div className="text-[10px] text-slate-500">
@@ -2364,30 +2978,40 @@ export function InspectView({
                             </div>
 
                             {lastInspectedSection.defectBoxes.map(
-                              (box, index) => (
-                                <div
-                                  key={index}
-                                  className="font-mono text-[11px] text-slate-700"
-                                >
-                                  Candidate {box.regionNumber || index + 1}:{' '}
-                                  {formatDefectDisplayName(box.label)} · {box.locationDescription} (
-                                  {(box.confidence * 100).toFixed(1)}% model confidence)
-                                </div>
-                              )
+                              (box, index) => {
+                                const m = getDefectBoxGeometryMetrics(
+                                  box,
+                                  lastInspectedSection.qualityMetrics.resolution
+                                );
+                                return (
+                                  <div
+                                    key={index}
+                                    className="font-mono text-[11px] text-slate-700 space-y-0.5 p-2 rounded bg-red-50/50 border border-red-200"
+                                  >
+                                    <div className="font-semibold text-red-950">
+                                      #{box.regionNumber || index + 1} · Class: {formatDefectDisplayName(box.label)} ({box.label}) · Confidence: {(box.confidence * 100).toFixed(1)}%
+                                    </div>
+                                    <div className="text-[10px] text-slate-700">
+                                      Top: {m.topPct}%{m.topPx !== null ? ` (${m.topPx}px)` : ''} · Left: {m.leftPct}%{m.leftPx !== null ? ` (${m.leftPx}px)` : ''} · Width: {m.widthPct}%{m.widthPx !== null ? ` (${m.widthPx}px)` : ''} · Height: {m.heightPct}%{m.heightPx !== null ? ` (${m.heightPx}px)` : ''}
+                                    </div>
+                                  </div>
+                                );
+                              }
                             )}
                           </div>
                         ) : (
                           <div className="text-[11px] text-slate-500 border-t border-slate-100 pt-2">
-                            {lastInspectedSection.localizationMode ===
-                            'pending'
-                              ? 'Defect Localization: Pending trained defect_localizer.onnx model.'
+                            {lastInspectedSection.localizationMode === 'pending'
+                              ? lastInspectedSection.visualInspection
+                                ? 'ONNX Localizer: Pending trained defect_localizer_finetuned.onnx (Visual AI Defect Markup above circled visible defects).'
+                                : 'ONNX Localizer: Pending trained defect_localizer_finetuned.onnx model.'
                               : lastInspectedSection.status ===
                                   'No Defect Detected (Not Certified)'
-                                ? 'No defect confidently detected. This image is not certified defect-free.'
+                                ? 'ONNX Localizer: No defect confidently detected.'
                                 : lastInspectedSection.localizationMode ===
                                     'none'
-                                  ? 'No defect confidently detected. This image is not certified defect-free.'
-                                  : 'No reliable localization result is available; inspection is inconclusive.'}
+                                  ? 'ONNX Localizer: No defect confidently detected.'
+                                  : 'ONNX Localizer: Pending trained defect_localizer_finetuned.onnx model (Visual AI Defect Markup above is active).'}
                           </div>
                         )}
 
@@ -2426,6 +3050,48 @@ export function InspectView({
             <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{uploadError}</span>
+            </div>
+          )}
+
+          {batchQualityRejections.length > 0 && (
+            <div className="p-4 rounded-lg bg-red-50 border border-red-300 text-xs text-red-900 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+                  <span>
+                    Quality Gate Rejected {batchQualityRejections.length} Image(s) — Review or Run With Quality Warning
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => void handleOverrideBatchRejections()}
+                    disabled={uploading}
+                    className="px-3 py-1.5 rounded bg-amber-700 text-white font-medium hover:bg-amber-800 disabled:opacity-50"
+                  >
+                    Inspect Rejected Image(s) Anyway (With Warning)
+                  </button>
+                  <button
+                    onClick={() => setBatchQualityRejections([])}
+                    className="text-red-700 hover:text-red-900 font-medium"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              <p className="text-red-800">
+                Poor lighting, severe shadows, blur, or excessive noise were paused at the Quality Gate. Retake clearer images or click above to inspect with warnings recorded:
+              </p>
+              <ul className="space-y-1 list-disc pl-5 text-red-900">
+                {batchQualityRejections.map((item) => (
+                  <li key={item.name}>
+                    <span className="font-mono font-medium">{item.name}</span>
+                    {item.qualityMetrics?.fabricColor
+                      ? ` · Cloth Color: ${item.qualityMetrics.fabricColor.name} (${item.qualityMetrics.fabricColor.hex})`
+                      : ''}
+                    : {item.reasons.join(' ')}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
@@ -2473,6 +3139,9 @@ export function InspectView({
                           Brightness {qm.brightness}/255
                           {qm.shadowRegion
                             ? ` · Darkest region: ${qm.shadowRegion}`
+                            : ''}
+                          {qm.fabricColor
+                            ? ` · Cloth color: ${qm.fabricColor.name} (${qm.fabricColor.hex})`
                             : ''}
                         </div>
                       </div>
@@ -2754,6 +3423,253 @@ export function InspectView({
             </div>
           )}
 
+          {videoQualityRejections.length > 0 &&
+            (() => {
+              const bestFrame = [...videoQualityRejections].sort(
+                (a, b) => b.qualityScore - a.qualityScore
+              )[0];
+              const bestColor = bestFrame?.qualityMetrics?.fabricColor;
+              return (
+                <div className="p-4 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        {videoQualityRejections.length} Video Frame(s) Held at Quality Gate
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() => void handleOverrideVideoFrames('best')}
+                        disabled={videoProcessing}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        Inspect Best Frame Anyway (With Quality Warning)
+                      </button>
+                      {videoQualityRejections.length > 1 && (
+                        <button
+                          onClick={() => void handleOverrideVideoFrames('all')}
+                          disabled={videoProcessing}
+                          className="px-3 py-1.5 rounded-lg bg-amber-700 text-white font-medium hover:bg-amber-800 disabled:opacity-50"
+                        >
+                          Inspect All {videoQualityRejections.length} Frames With Warnings
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {bestFrame && (
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-white/85 border border-amber-200 rounded-lg p-3 items-center">
+                      {bestFrame.previewDataUrl && (
+                        <div className="md:col-span-3 aspect-[4/3] bg-slate-950 rounded overflow-hidden border border-slate-200">
+                          <img
+                            src={bestFrame.previewDataUrl}
+                            alt={`Best sampled frame (${bestFrame.label})`}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      )}
+                      <div className={bestFrame.previewDataUrl ? 'md:col-span-9 space-y-2' : 'md:col-span-12 space-y-2'}>
+                        <div className="font-semibold text-slate-900">
+                          Preliminary Readout — Best Available Frame: {bestFrame.label}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="p-2 rounded bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                            <div>
+                              <div className="text-[10px] text-slate-500">Estimated Cloth Color</div>
+                              <div className="font-medium text-slate-900">
+                                {bestColor ? `${bestColor.name} (${bestColor.hex})` : 'Unavailable'}
+                              </div>
+                            </div>
+                            {bestColor && (
+                              <span
+                                className="w-5 h-5 rounded border border-slate-300 shrink-0"
+                                style={{ backgroundColor: bestColor.hex }}
+                              />
+                            )}
+                          </div>
+                          <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                            <div className="text-[10px] text-slate-500">Lighting & Sharpness</div>
+                            <div className="font-mono text-slate-900">
+                              {bestFrame.qualityMetrics
+                                ? `Uniformity ${Math.round(bestFrame.qualityMetrics.lightingUniformity * 100)}% · Sharpness ${bestFrame.qualityMetrics.sharpness}`
+                                : 'Quality metrics unavailable'}
+                            </div>
+                          </div>
+                          <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                            <div className="text-[10px] text-slate-500">Material & Defects</div>
+                            <div className="text-slate-700">
+                              Click <span className="font-semibold">Inspect Best Frame Anyway</span> above to run Cotton/Polyester & Hole/Oil Spot checks.
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <ul className="space-y-1 list-disc pl-5">
+                    {videoQualityRejections.map((item) => (
+                      <li key={item.label}>
+                        <span className="font-mono font-medium">{item.label}</span>: {item.reasons.join(' ')}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })()}
+
+          {!videoProcessing && lastInspectedSection && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <div>
+                  <div className="text-sm font-semibold text-slate-900">
+                    Latest Analyzed Video Frame — Section #{lastInspectedSection.sectionIndex}
+                  </div>
+                  <div className="text-[11px] text-slate-500 font-mono">
+                    {lastInspectedSection.qualityMetrics.imageCondition} · Uniformity{' '}
+                    {Math.round(lastInspectedSection.qualityMetrics.lightingUniformity * 100)}% ·{' '}
+                    {lastInspectedSection.timings.totalMs} ms
+                  </div>
+                </div>
+                <StatusLabel
+                  status={lastInspectedSection.status}
+                  defectBoxCount={lastInspectedSection.defectBoxes.length}
+                />
+              </div>
+
+              {lastInspectedSection.uploadWarning && (
+                <div className="p-2.5 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-950">
+                  <span className="font-semibold">Quality Warning Recorded:</span>{' '}
+                  {lastInspectedSection.uploadWarning}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                <div className="md:col-span-4 aspect-[4/3] bg-slate-950 rounded-lg overflow-hidden border border-slate-200">
+                  <img
+                    src={
+                      lastInspectedSection.visualInspection?.annotatedImageUrl ||
+                      lastInspectedSection.annotatedImageUrl ||
+                      lastInspectedSection.originalImageUrl
+                    }
+                    alt={`Analyzed video frame section ${lastInspectedSection.sectionIndex}`}
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div className="md:col-span-8 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="p-2.5 rounded bg-white border border-slate-200 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] text-slate-500">Estimated Cloth Color</div>
+                        <div className="font-medium text-slate-900 mt-0.5">
+                          {lastInspectedSection.qualityMetrics.fabricColor
+                            ? `${lastInspectedSection.qualityMetrics.fabricColor.name} (${lastInspectedSection.qualityMetrics.fabricColor.hex})`
+                            : 'Unavailable'}
+                        </div>
+                      </div>
+                      {lastInspectedSection.qualityMetrics.fabricColor && (
+                        <span
+                          className="w-6 h-6 rounded border border-slate-300 shrink-0"
+                          style={{
+                            backgroundColor:
+                              lastInspectedSection.qualityMetrics.fabricColor.hex,
+                          }}
+                        />
+                      )}
+                    </div>
+                    <div className="p-2.5 rounded bg-white border border-slate-200">
+                      <div className="text-[11px] text-slate-500">
+                        Experimental Visual Material
+                      </div>
+                      <div className="font-medium text-slate-900 mt-0.5">
+                        {formatExperimentalMaterialPrediction(
+                          lastInspectedSection.materialPrediction,
+                          lastInspectedSection.materialConfidence,
+                          lastInspectedSection.materialProbabilities
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {lastInspectedSection.visualInspection ? (
+                    <div className="p-2.5 rounded bg-blue-50/60 border border-blue-200 space-y-2">
+                      <div className="font-semibold text-blue-950 text-[11px]">
+                        Visual AI Defect Markup ({lastInspectedSection.visualInspection.findings.length} circled)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            { key: 'stain', title: 'Stains' },
+                            { key: 'hole', title: 'Holes' },
+                            { key: 'broken_end', title: 'Broken Threads' },
+                            { key: 'oil_spot', title: 'Oil Spots' },
+                          ] as const
+                        ).map((cat) => {
+                          const count = lastInspectedSection.visualInspection!.findings.filter(
+                            (f) => f.label === cat.key
+                          ).length;
+                          return (
+                            <div
+                              key={cat.key}
+                              className={`p-2 rounded border ${
+                                count > 0
+                                  ? 'bg-red-50 border-red-200 text-red-950'
+                                  : 'bg-white border-slate-200 text-slate-600'
+                              }`}
+                            >
+                              <div className="font-semibold text-[11px]">{cat.title}</div>
+                              <div className="text-[10px] font-mono mt-0.5">
+                                {count > 0 ? `${count} circled` : 'None spotted'}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="text-[11px] text-slate-800">
+                        {lastInspectedSection.visualInspection.summary}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-3 gap-2">
+                        {summarizeDefectChecks(
+                          lastInspectedSection,
+                          settings.confidenceThreshold
+                        ).map((item) => (
+                          <div
+                            key={item.label}
+                            className={`p-2 rounded border ${
+                              item.flagged
+                                ? 'bg-amber-50 border-amber-200 text-amber-950'
+                                : 'bg-white border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            <div className="font-semibold text-[11px]">{item.displayName}</div>
+                            <div className="text-[10px] mt-0.5">{item.statusText}</div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {getUnlocalizedClassifierMessage(
+                        lastInspectedSection.defectCategory,
+                        lastInspectedSection.confidence,
+                        lastInspectedSection.defectBoxes
+                      ) && (
+                        <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                          {getUnlocalizedClassifierMessage(
+                            lastInspectedSection.defectCategory,
+                            lastInspectedSection.confidence,
+                            lastInspectedSection.defectBoxes
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {videoPreviewUrl && (
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-slate-700">
@@ -2826,7 +3742,11 @@ export function InspectView({
               >
                 <div className="aspect-[4/3] bg-slate-200 relative overflow-hidden">
                   <img
-                    src={sec.annotatedImageUrl || sec.originalImageUrl}
+                    src={
+                      sec.visualInspection?.annotatedImageUrl ||
+                      sec.annotatedImageUrl ||
+                      sec.originalImageUrl
+                    }
                     alt={`Fabric section ${sec.sectionIndex}`}
                     className="w-full h-full object-cover"
                   />
@@ -2853,7 +3773,10 @@ export function InspectView({
                       : 'Awaiting trained classifier'}
                   </div>
 
-                  <div className="text-[11px] text-slate-500 font-mono">
+                  <div className="text-[11px] text-slate-500 font-mono truncate">
+                    {sec.qualityMetrics.fabricColor
+                      ? `${sec.qualityMetrics.fabricColor.name} · `
+                      : ''}
                     {sec.qualityMetrics.imageCondition} · Bright{' '}
                     {sec.qualityMetrics.brightness}
                   </div>

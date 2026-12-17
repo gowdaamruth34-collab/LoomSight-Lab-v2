@@ -2,6 +2,7 @@ import sharp from 'sharp';
 import type {
   CalibrationSettings,
   EnhancementRecommendation,
+  FabricColorSummary,
   ImageConditionLabel,
   QualityIssue,
   QualityMetrics,
@@ -78,6 +79,128 @@ export interface ServerImageAnalysisResult {
 
 const IMAGENET_MEAN = [0.485, 0.456, 0.406];
 const IMAGENET_STD = [0.229, 0.224, 0.225];
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export function classifyRgbToColorName(r: number, g: number, b: number): string {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+
+  let h = 0;
+  if (d > 0) {
+    if (max === rn) h = ((gn - bn) / d) % 6;
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+
+  const maxDiff255 = d * 255;
+  if (s < 0.12 || maxDiff255 < 18) {
+    if (l >= 0.85) return 'White / Off-White';
+    if (l >= 0.65) return 'Light Gray';
+    if (l >= 0.38) return 'Gray';
+    if (l >= 0.18) return 'Charcoal / Dark Gray';
+    return 'Black';
+  }
+
+  if (s < 0.32 && h >= 20 && h <= 55 && l >= 0.6) {
+    return 'Cream / Beige';
+  }
+
+  if (h < 15 || h >= 345) {
+    if (l < 0.3) return 'Maroon / Dark Red';
+    if (l > 0.72) return 'Pink / Rose';
+    return 'Red';
+  }
+  if (h < 40) {
+    return l < 0.38 ? 'Brown' : 'Orange / Rust';
+  }
+  if (h < 65) {
+    if (s < 0.38 && l < 0.55) return 'Olive / Khaki';
+    if (l >= 0.75) return 'Cream / Light Yellow';
+    return 'Yellow / Gold';
+  }
+  if (h < 155) {
+    if (s < 0.32 && l < 0.45) return 'Olive Green';
+    if (l < 0.28) return 'Dark Green';
+    return 'Green';
+  }
+  if (h < 190) {
+    return 'Teal / Cyan';
+  }
+  if (h < 250) {
+    if (l >= 0.68) return 'Light Blue';
+    if (l <= 0.28) return 'Navy Blue';
+    return 'Blue';
+  }
+  if (h < 305) {
+    return 'Purple / Violet';
+  }
+  return l >= 0.6 ? 'Pink / Rose' : 'Magenta / Plum';
+}
+
+export function estimateFabricColorFromRgbBuffer(
+  rgbData: Uint8Array | Buffer,
+  width: number,
+  height: number,
+  hasUnevenLighting = false
+): FabricColorSummary {
+  const startRow = Math.floor(height * 0.12);
+  const endRow = Math.max(startRow + 1, Math.ceil(height * 0.88));
+  const startCol = Math.floor(width * 0.12);
+  const endCol = Math.max(startCol + 1, Math.ceil(width * 0.88));
+
+  const samples: Array<{ y: number; r: number; g: number; b: number }> = [];
+  for (let row = startRow; row < endRow; row++) {
+    for (let col = startCol; col < endCol; col++) {
+      const off = (row * width + col) * 3;
+      const r = rgbData[off];
+      const g = rgbData[off + 1];
+      const b = rgbData[off + 2];
+      const y = 0.299 * r + 0.587 * g + 0.114 * b;
+      samples.push({ y, r, g, b });
+    }
+  }
+
+  samples.sort((a, b) => a.y - b.y);
+  const total = samples.length;
+  // When lighting is uneven (e.g., large shadow on one side), sample from the upper
+  // well-lit half [50%..85%] so dark shadows and top glare spikes don't skew cloth color.
+  const lowIdx = total >= 10 ? Math.floor(total * (hasUnevenLighting ? 0.5 : 0.2)) : 0;
+  const highIdx = total >= 10 ? Math.max(lowIdx + 1, Math.ceil(total * (hasUnevenLighting ? 0.85 : 0.8))) : total;
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  const count = Math.max(1, highIdx - lowIdx);
+  for (let i = lowIdx; i < highIdx; i++) {
+    rSum += samples[i].r;
+    gSum += samples[i].g;
+    bSum += samples[i].b;
+  }
+
+  const rMean = Math.round(rSum / count);
+  const gMean = Math.round(gSum / count);
+  const bMean = Math.round(bSum / count);
+  return {
+    name: classifyRgbToColorName(rMean, gMean, bMean),
+    hex: rgbToHex(rMean, gMean, bMean),
+    rgb: [rMean, gMean, bMean],
+    lightingNote: hasUnevenLighting
+      ? 'Estimated from better-lit fabric area; shadows or uneven lighting may shift the shade.'
+      : 'Estimated average surface color under current lighting.',
+  };
+}
 
 export async function createPreviewDataUrl(buffer: Buffer): Promise<string> {
   const thumb = await sharp(buffer)
@@ -494,6 +617,13 @@ export async function analyzeAndPreprocessImage(
   const t1 = process.hrtime.bigint();
   const preprocessingMs = Number(t1 - t0) / 1e6;
 
+  const fabricColor = estimateFabricColorFromRgbBuffer(
+    rgbData,
+    targetSize,
+    targetSize,
+    lightingUniformity < settings.uniformityMin
+  );
+
   return {
     qualityMetrics: {
       brightness: Number(brightness.toFixed(1)),
@@ -508,6 +638,7 @@ export async function analyzeAndPreprocessImage(
       motionDelta: 0,
       skinIntrusionRatio: Number(skinIntrusionRatio.toFixed(3)),
       resolution: { width: origWidth, height: origHeight },
+      fabricColor,
       imageCondition,
       qualitySeverity,
       roiStatus,

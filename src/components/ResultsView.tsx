@@ -1,14 +1,22 @@
 
 import { useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
   Download,
   FileSpreadsheet,
   FileText,
   Printer,
   RefreshCw,
-  AlertTriangle,
 } from 'lucide-react';
-import type { InspectionSession, ModelMetadata } from '../types/inspection';
+import type {
+  ActualDefectGroundTruth,
+  BoxReviewVerdict,
+  InspectionSession,
+  ModelMetadata,
+  SectionRecord,
+  SectionVerification,
+} from '../types/inspection';
 import { apiFetch } from '../utils/api';
 import {
   downloadCsvReport,
@@ -19,15 +27,33 @@ import { StatusLabel } from './StatusLabel';
 import {
   countDefectsByLabel,
   formatDefectDisplayName,
+  getDefectBoxGeometryMetrics,
   getUnlocalizedClassifierMessage,
+  summarizePerClassVerification,
 } from '../utils/defects';
-import { formatExperimentalMaterialPrediction } from '../utils/material';
+import {
+  formatExperimentalMaterialPrediction,
+  normalizeMaterialCategoryLabel,
+} from '../utils/material';
 
 interface ResultsViewProps {
   session: InspectionSession | null;
   models: ModelMetadata[];
   onSessionUpdated: (session: InspectionSession) => void;
   onGoToInspect: () => void;
+}
+
+function buildDefaultVerification(section: SectionRecord): SectionVerification {
+  const existing = section.verification;
+  return {
+    groundTruth: existing?.groundTruth || 'unreviewed',
+    boxVerdicts: section.defectBoxes.map(
+      (_box, idx) => existing?.boxVerdicts?.[idx] || 'unreviewed'
+    ),
+    missedDefects: existing?.missedDefects ?? 0,
+    notes: existing?.notes ?? '',
+    verifiedAt: existing?.verifiedAt ?? null,
+  };
 }
 
 export function ResultsView({
@@ -39,6 +65,10 @@ export function ResultsView({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
   const [reanalyzeError, setReanalyzeError] = useState<string | null>(null);
+  const [savingVerificationId, setSavingVerificationId] = useState<string | null>(null);
+  const [verificationDrafts, setVerificationDrafts] = useState<
+    Record<string, SectionVerification>
+  >({});
 
   if (!session) {
     return (
@@ -91,6 +121,58 @@ export function ResultsView({
       setExportingPdf(false);
     }
   };
+
+  const getDraft = (section: SectionRecord): SectionVerification =>
+    verificationDrafts[section.id] || buildDefaultVerification(section);
+
+  const updateDraft = (
+    section: SectionRecord,
+    updater: (prev: SectionVerification) => SectionVerification
+  ) => {
+    setVerificationDrafts((prev) => ({
+      ...prev,
+      [section.id]: updater(prev[section.id] || buildDefaultVerification(section)),
+    }));
+  };
+
+  const handleSaveVerification = async (section: SectionRecord) => {
+    const draft = getDraft(section);
+    setSavingVerificationId(section.id);
+    setReanalyzeError(null);
+    try {
+      const res = await apiFetch(
+        `/api/sessions/${session.id}/sections/${section.id}/verification`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            groundTruth: draft.groundTruth,
+            boxVerdicts: draft.boxVerdicts,
+            missedDefects: draft.missedDefects,
+            notes: draft.notes,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.session) {
+        throw new Error(data.error || `Failed to save verification (HTTP ${res.status}).`);
+      }
+      setVerificationDrafts((prev) => {
+        const next = { ...prev };
+        delete next[section.id];
+        return next;
+      });
+      onSessionUpdated(data.session as InspectionSession);
+    } catch (err) {
+      setReanalyzeError(
+        err instanceof Error ? err.message : 'Failed to save verification.'
+      );
+    } finally {
+      setSavingVerificationId(null);
+    }
+  };
+
+  const perClassSummary = summarizePerClassVerification(session.sections);
 
   return (
     <div className="space-y-6 print-only-full">
@@ -192,6 +274,61 @@ export function ResultsView({
         </div>
       </div>
 
+      {/* Per-Class Real-Image Localization Verification Summary */}
+      {session.sections.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-slate-900">
+                Per-Class Localization Verification Summary
+              </h2>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Compare predicted boxes on the untouched original images against visible defects below to record true matches, false positives, and missed defects per class.
+              </p>
+            </div>
+            <div className="text-[11px] font-mono text-slate-600">
+              Unreviewed images: {perClassSummary.unreviewedImages}
+              {perClassSummary.multipleDefectImages > 0
+                ? ` · Multi-defect images: ${perClassSummary.multipleDefectImages}`
+                : ''}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] text-slate-500">
+                  <th className="py-1.5 pr-3 font-medium">Actual Image Category</th>
+                  <th className="py-1.5 px-3 font-medium">Tested Images</th>
+                  <th className="py-1.5 px-3 font-medium">Predicted Boxes</th>
+                  <th className="py-1.5 px-3 font-medium">Matched Visible (TP)</th>
+                  <th className="py-1.5 px-3 font-medium">False Positives (FP)</th>
+                  <th className="py-1.5 px-3 font-medium">Missed Defects (FN)</th>
+                  <th className="py-1.5 pl-3 font-medium">Unreviewed Boxes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                {perClassSummary.rows.map((row) => (
+                  <tr key={row.category}>
+                    <td className="py-2 pr-3 font-sans font-medium text-slate-900">
+                      {row.label}
+                    </td>
+                    <td className="py-2 px-3 text-slate-800">{row.imagesTested}</td>
+                    <td className="py-2 px-3 text-slate-800">{row.predictedBoxes}</td>
+                    <td className="py-2 px-3 text-emerald-700">{row.truePositives}</td>
+                    <td className="py-2 px-3 text-red-700">{row.falsePositives}</td>
+                    <td className="py-2 px-3 text-amber-700">
+                      {row.category === 'defect_free' ? '—' : row.missedDefects}
+                    </td>
+                    <td className="py-2 pl-3 text-slate-500">{row.unreviewedBoxes}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Per-Section Detailed Cards */}
       {session.sections.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-3">
@@ -205,7 +342,9 @@ export function ResultsView({
         </div>
       ) : (
         <div className="space-y-4">
-          {session.sections.map((sec) => (
+          {session.sections.map((sec) => {
+            const draft = getDraft(sec);
+            return (
             <article
               key={sec.id}
               className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
@@ -215,6 +354,11 @@ export function ResultsView({
                   <h2 className="text-base font-semibold text-slate-900">
                     Section {sec.sectionIndex}
                   </h2>
+                  {sec.originalFilename && (
+                    <span className="text-xs font-mono text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
+                      {sec.originalFilename}
+                    </span>
+                  )}
                   <span className="text-xs font-mono text-slate-500">
                     {sec.id} · {sec.source.toUpperCase()} ·{' '}
                     {new Date(sec.capturedAt).toLocaleTimeString()}
@@ -299,25 +443,32 @@ export function ResultsView({
 
                   <div className="space-y-1">
                     <div className="text-[11px] font-medium text-slate-500">
-                      Original Image with Localized Boxes
+                      {sec.visualInspection?.annotatedImageUrl && !sec.annotatedImageUrl
+                        ? 'Visual AI Defect Markup (Circled)'
+                        : 'Original Image with Localized Boxes'}
                     </div>
-                    {sec.annotatedImageUrl ? (
+                    {sec.annotatedImageUrl || sec.visualInspection?.annotatedImageUrl ? (
                       <>
                         <div className="aspect-[4/3] bg-slate-100 border border-slate-200 rounded overflow-hidden">
                           <img
-                            src={sec.annotatedImageUrl}
-                            alt={`Localized defects section ${sec.sectionIndex}`}
+                            src={sec.annotatedImageUrl || sec.visualInspection!.annotatedImageUrl!}
+                            alt={`Marked defects section ${sec.sectionIndex}`}
                             className="w-full h-full object-contain"
                           />
                         </div>
                         <a
-                          href={sec.annotatedImageUrl}
-                          download={`${session.id}-section-${sec.sectionIndex}-annotated.png`}
+                          href={sec.annotatedImageUrl || sec.visualInspection!.annotatedImageUrl!}
+                          download={`${session.id}-section-${sec.sectionIndex}-marked.png`}
                           className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900"
                         >
                           <Download className="w-3 h-3" />
-                          Download annotated photo
+                          Download marked photo
                         </a>
+                        {sec.visualInspection && (
+                          <div className="text-[11px] text-slate-700 bg-blue-50/70 border border-blue-200 rounded p-2">
+                            <span className="font-semibold">Visual AI:</span> {sec.visualInspection.summary}
+                          </div>
+                        )}
                       </>
                     ) : (
                       <div className="aspect-[4/3] bg-slate-50 border border-dashed border-slate-300 rounded flex flex-col items-center justify-center p-3 text-center">
@@ -397,10 +548,21 @@ export function ResultsView({
                     </div>
                   </div>
                   <div className="p-2.5 rounded bg-slate-50 border border-slate-200/80">
-                    <div className="text-[11px] text-slate-500">Image Condition</div>
+                    <div className="text-[11px] text-slate-500">Image Condition & Cloth Color</div>
                     <div className="mt-0.5 font-medium text-slate-900">
                       {sec.qualityMetrics.imageCondition}
                     </div>
+                    {sec.qualityMetrics.fabricColor && (
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-700">
+                        <span
+                          className="w-3.5 h-3.5 rounded border border-slate-300 shrink-0"
+                          style={{ backgroundColor: sec.qualityMetrics.fabricColor.hex }}
+                        />
+                        <span>
+                          {sec.qualityMetrics.fabricColor.name} ({sec.qualityMetrics.fabricColor.hex})
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <div className="p-2.5 rounded bg-slate-50 border border-slate-200/80">
                     <div className="text-[11px] text-slate-500">Processing Status</div>
@@ -542,12 +704,17 @@ export function ResultsView({
                         0,
                         Math.min(100, item.probability * 100)
                       );
+                      const normalizedLabel = normalizeMaterialCategoryLabel(item.label);
+                      const displayLabel =
+                        normalizedLabel === 'Cotton Mixed'
+                          ? 'Cotton Mixed (mapped to Unknown / Needs Review)'
+                          : normalizedLabel;
 
                       return (
                         <div key={`${item.label}-${index}`} className="space-y-1">
                           <div className="flex items-center justify-between gap-3 text-xs">
                             <span className="font-medium text-slate-700 truncate">
-                              {item.label}
+                              {displayLabel}
                             </span>
                             <span className="font-mono tabular-nums text-slate-900 shrink-0">
                               {percentage.toFixed(2)}%
@@ -556,7 +723,7 @@ export function ResultsView({
                           <div
                             className="h-2 w-full rounded-full bg-slate-100 overflow-hidden"
                             role="progressbar"
-                            aria-label={`${item.label} probability`}
+                            aria-label={`${displayLabel} probability`}
                             aria-valuemin={0}
                             aria-valuemax={100}
                             aria-valuenow={percentage}
@@ -577,8 +744,8 @@ export function ResultsView({
                 )}
               </div>
 
-              {/* Detailed Localized Defect Regions List */}
-              <div className="border-t border-slate-100 pt-3">
+              {/* Detailed Localized Defect Regions List & Visual Verification */}
+              <div className="border-t border-slate-100 pt-3 space-y-4">
                 {sec.defectBoxes.length > 0 ? (
                   <div className="space-y-2">
                     <div className="text-xs font-semibold text-slate-900">
@@ -589,36 +756,133 @@ export function ResultsView({
                       Confidence scores are model outputs; independent detection accuracy has not been verified.
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
-                      {sec.defectBoxes.map((box, idx) => (
-                        <div
-                          key={idx}
-                          className="p-2.5 rounded bg-red-50/60 border border-red-200 space-y-0.5"
-                        >
-                          <div className="font-semibold text-red-950">
-                            Candidate {box.regionNumber || idx + 1}: {formatDefectDisplayName(box.label)}
+                      {sec.defectBoxes.map((box, idx) => {
+                        const m = getDefectBoxGeometryMetrics(box, sec.qualityMetrics.resolution);
+                        const verdict = draft.boxVerdicts[idx] || 'unreviewed';
+                        return (
+                          <div
+                            key={idx}
+                            className="p-2.5 rounded bg-red-50/60 border border-red-200 space-y-1.5"
+                          >
+                            <div className="font-semibold text-red-950">
+                              #{box.regionNumber || idx + 1} · Class: {formatDefectDisplayName(box.label)} ({box.label})
+                            </div>
+                            <div className="text-[11px] font-mono tabular-nums text-red-800">
+                              Confidence: {(box.confidence * 100).toFixed(1)}% · {box.locationDescription || 'Frame Region'}
+                            </div>
+                            <div className="text-[10px] font-mono tabular-nums text-slate-700 grid grid-cols-2 gap-x-2 gap-y-0.5">
+                              <span>Top: {m.topPct}%{m.topPx !== null ? ` (${m.topPx}px)` : ''}</span>
+                              <span>Left: {m.leftPct}%{m.leftPx !== null ? ` (${m.leftPx}px)` : ''}</span>
+                              <span>Width: {m.widthPct}%{m.widthPx !== null ? ` (${m.widthPx}px)` : ''}</span>
+                              <span>Height: {m.heightPct}%{m.heightPx !== null ? ` (${m.heightPx}px)` : ''}</span>
+                            </div>
+                            <label className="no-print block pt-1 border-t border-red-200/70 text-[10px] text-slate-700">
+                              Visual box check
+                              <select
+                                value={verdict}
+                                onChange={(event) => {
+                                  const nextVerdict = event.target.value as BoxReviewVerdict;
+                                  updateDraft(sec, (prev) => {
+                                    const nextVerdicts = [...prev.boxVerdicts];
+                                    nextVerdicts[idx] = nextVerdict;
+                                    return { ...prev, boxVerdicts: nextVerdicts };
+                                  });
+                                }}
+                                className="mt-0.5 block w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                              >
+                                <option value="unreviewed">Unreviewed</option>
+                                <option value="match">Matches Visible Defect (TP)</option>
+                                <option value="false_positive">False Positive (FP)</option>
+                              </select>
+                            </label>
                           </div>
-                          <div className="text-[11px] font-mono tabular-nums text-red-800">
-                            Region: {box.locationDescription || 'Frame Region'} · Model confidence:{' '}
-                            {(box.confidence * 100).toFixed(1)}%
-                          </div>
-                          <div className="text-[10px] font-mono tabular-nums text-slate-600">
-                            Norm [x={(box.x * 100).toFixed(0)}%, y={(box.y * 100).toFixed(0)}%, w=
-                            {(box.width * 100).toFixed(0)}%, h={(box.height * 100).toFixed(0)}%]
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 ) : (
                   <div className="text-xs text-slate-500">
                     {sec.modelSnapshot.localizer.includes('Pending')
-                      ? 'Spatial Defect Localization: Pending — defect_localizer.onnx is not loaded. Image-level classification models do not invent bounding boxes.'
-                      : 'No defect was confidently localized. This image is not certified defect-free.'}
+                      ? 'Spatial Defect Localization: Pending — defect_localizer_finetuned.onnx is not loaded. Image-level classification models do not invent bounding boxes.'
+                      : 'No defect confidently detected. This image is not certified defect-free.'}
                   </div>
                 )}
+
+                {/* Record visible defect ground truth, missed defects, and notes */}
+                <div className="no-print p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Record Visual Verification (False Positives, Missed Defects & Class Result)
+                    </div>
+                    {sec.verification?.verifiedAt && (
+                      <span className="text-[10px] font-mono text-emerald-700">
+                        Saved {new Date(sec.verification.verifiedAt).toLocaleTimeString()}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end text-xs">
+                    <label className="text-slate-700">
+                      Actual visible image class
+                      <select
+                        value={draft.groundTruth}
+                        onChange={(event) =>
+                          updateDraft(sec, (prev) => ({
+                            ...prev,
+                            groundTruth: event.target.value as ActualDefectGroundTruth,
+                          }))
+                        }
+                        className="mt-1 block w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="unreviewed">Not Reviewed</option>
+                        <option value="broken_end">Broken End (broken_end)</option>
+                        <option value="hole">Hole (hole)</option>
+                        <option value="oil_spot">Oil Spot (oil_spot)</option>
+                        <option value="multiple">Multiple Defects</option>
+                        <option value="defect_free">Defect-Free Fabric</option>
+                      </select>
+                    </label>
+                    <label className="text-slate-700">
+                      Missed visible defects (FN)
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        value={draft.missedDefects}
+                        onChange={(event) =>
+                          updateDraft(sec, (prev) => ({
+                            ...prev,
+                            missedDefects: Math.max(0, Math.min(50, Math.floor(Number(event.target.value) || 0))),
+                          }))
+                        }
+                        className="mt-1 block w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                      />
+                    </label>
+                    <label className="text-slate-700">
+                      Verification note (optional)
+                      <input
+                        type="text"
+                        value={draft.notes}
+                        onChange={(event) =>
+                          updateDraft(sec, (prev) => ({ ...prev, notes: event.target.value }))
+                        }
+                        placeholder="e.g. Box matches hairline warp thread"
+                        className="mt-1 block w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </label>
+                    <button
+                      onClick={() => void handleSaveVerification(sec)}
+                      disabled={savingVerificationId === sec.id}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      {savingVerificationId === sec.id ? 'Saving...' : 'Save Verification'}
+                    </button>
+                  </div>
+                </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

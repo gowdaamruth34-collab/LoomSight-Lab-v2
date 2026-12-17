@@ -9,15 +9,11 @@ interface BatchSummaryCardProps {
   onViewResults: () => void;
 }
 
-export function BatchSummaryCard({ session, onViewResults }: BatchSummaryCardProps) {
-  if (session.sections.length === 0) return null;
-
-  const allBoxes = session.sections.flatMap((s) => s.defectBoxes);
-  const counts = countDefectsByLabel(allBoxes);
-  const countMap = new Map(counts.map((c) => [c.label, c.count]));
-
+export function computeDominantBatchMaterial(
+  sections: ReadonlyArray<Pick<InspectionSession['sections'][number], 'materialPrediction' | 'materialConfidence'>>
+): { material: string; confidence: number | null } {
   const materialVotes = new Map<string, { count: number; confSum: number }>();
-  for (const s of session.sections) {
+  for (const s of sections) {
     const label = s.materialPrediction || 'Unknown';
     if (s.materialConfidence !== null) {
       const prev = materialVotes.get(label) || { count: 0, confSum: 0 };
@@ -28,20 +24,51 @@ export function BatchSummaryCard({ session, onViewResults }: BatchSummaryCardPro
     }
   }
 
-  let dominantMaterial = 'Unknown';
-  let dominantConfidence: number | null = null;
-  let bestCount = -1;
+  const unknownStats = materialVotes.get('Unknown');
+  const unknownCount = unknownStats?.count ?? 0;
+
+  let bestSupportedLabel: string | null = null;
+  let bestSupportedCount = 0;
+  let bestSupportedTie = false;
+
   for (const [label, stats] of materialVotes.entries()) {
-    if (label !== 'Unknown' && stats.count > bestCount) {
-      bestCount = stats.count;
-      dominantMaterial = label;
-      dominantConfidence = stats.confSum / stats.count;
+    if (label === 'Unknown') continue;
+    if (stats.count > bestSupportedCount) {
+      bestSupportedCount = stats.count;
+      bestSupportedLabel = label;
+      bestSupportedTie = false;
+    } else if (stats.count === bestSupportedCount) {
+      bestSupportedTie = true;
     }
   }
-  if (dominantMaterial === 'Unknown' && materialVotes.has('Unknown')) {
-    const u = materialVotes.get('Unknown')!;
-    dominantConfidence = u.confSum / u.count;
+
+  if (
+    bestSupportedLabel &&
+    !bestSupportedTie &&
+    bestSupportedCount > unknownCount
+  ) {
+    const stats = materialVotes.get(bestSupportedLabel)!;
+    return {
+      material: bestSupportedLabel,
+      confidence: stats.confSum / stats.count,
+    };
   }
+
+  return {
+    material: 'Unknown',
+    confidence: unknownStats ? unknownStats.confSum / unknownStats.count : null,
+  };
+}
+
+export function BatchSummaryCard({ session, onViewResults }: BatchSummaryCardProps) {
+  if (session.sections.length === 0) return null;
+
+  const allBoxes = session.sections.flatMap((s) => s.defectBoxes);
+  const counts = countDefectsByLabel(allBoxes);
+  const countMap = new Map(counts.map((c) => [c.label, c.count]));
+
+  const { material: dominantMaterial, confidence: dominantConfidence } =
+    computeDominantBatchMaterial(session.sections);
 
   const annotatedSections = session.sections.filter((s) => s.annotatedImageUrl);
 
@@ -91,10 +118,25 @@ export function BatchSummaryCard({ session, onViewResults }: BatchSummaryCardPro
           </div>
         </div>
         <div className="p-3 rounded bg-slate-50 border border-slate-200">
-          <div className="text-slate-500">Dominant Material</div>
+          <div className="text-slate-500">Dominant Material & Cloth Color</div>
           <div className="mt-1 text-xs font-medium text-slate-900">
             {formatExperimentalMaterialPrediction(dominantMaterial, dominantConfidence)}
           </div>
+          {(() => {
+            const firstColor = session.sections.find((s) => s.qualityMetrics.fabricColor)?.qualityMetrics.fabricColor;
+            if (!firstColor) return null;
+            return (
+              <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-700">
+                <span
+                  className="w-3.5 h-3.5 rounded border border-slate-300 shrink-0"
+                  style={{ backgroundColor: firstColor.hex }}
+                />
+                <span>
+                  {firstColor.name} ({firstColor.hex})
+                </span>
+              </div>
+            );
+          })()}
         </div>
       </div>
 

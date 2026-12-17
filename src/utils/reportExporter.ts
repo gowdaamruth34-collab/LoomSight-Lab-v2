@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import type { InspectionSession, ModelMetadata, SectionStatus } from '../types/inspection';
 import {
   countDefectsByLabel,
+  formatDefectCoordinates,
   formatDefectDisplayName,
   getUnlocalizedClassifierMessage,
 } from './defects';
@@ -197,7 +198,7 @@ export function downloadCsvReport(session: InspectionSession): void {
     s.defectBoxes
       .map(
         (b, i) =>
-          `AI candidate ${b.regionNumber || i + 1}: ${formatDefectDisplayName(b.label)} @ ${b.locationDescription || 'Region'} (${(b.confidence * 100).toFixed(1)}% model confidence)`
+          `AI candidate ${b.regionNumber || i + 1}: ${formatDefectDisplayName(b.label)} @ ${b.locationDescription || 'Region'} [${formatDefectCoordinates(b, s.qualityMetrics.resolution)}] (${(b.confidence * 100).toFixed(1)}% model confidence)`
       )
       .join('; '),
     formatExperimentalMaterialPrediction(
@@ -406,7 +407,7 @@ export async function downloadPdfReport(
       const boxSummary = sec.defectBoxes
         .map(
           (b, i) =>
-            `AI candidate ${b.regionNumber || i + 1}: ${formatDefectDisplayName(b.label)} @ ${b.locationDescription || 'Region'} (${(b.confidence * 100).toFixed(1)}% model confidence)`
+            `AI candidate ${b.regionNumber || i + 1}: ${formatDefectDisplayName(b.label)} @ ${b.locationDescription || 'Region'} [${formatDefectCoordinates(b, sec.qualityMetrics.resolution)}] (${(b.confidence * 100).toFixed(1)}% model confidence)`
         )
         .join(' | ');
       const wrappedBoxes = doc.splitTextToSize(
@@ -433,16 +434,31 @@ export async function downloadPdfReport(
       ? await fetchImageDataUrl(sec.annotatedImageUrl)
       : null;
 
+    const detectPdfImgFormat = (dataUrl: string): 'PNG' | 'JPEG' =>
+      dataUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+
     if (origDataUrl) {
       let xCursor = 14;
-      doc.addImage(origDataUrl, 'JPEG', xCursor, y, 42, 32);
-      xCursor += 46;
-      if (enhDataUrl) {
-        doc.addImage(enhDataUrl, 'PNG', xCursor, y, 42, 32);
+      try {
+        doc.addImage(origDataUrl, detectPdfImgFormat(origDataUrl), xCursor, y, 42, 32);
         xCursor += 46;
+      } catch {
+        // Skip unembeddable image without aborting remaining report sections
+      }
+      if (enhDataUrl) {
+        try {
+          doc.addImage(enhDataUrl, detectPdfImgFormat(enhDataUrl), xCursor, y, 42, 32);
+          xCursor += 46;
+        } catch {
+          // ignore
+        }
       }
       if (annDataUrl) {
-        doc.addImage(annDataUrl, 'PNG', xCursor, y, 42, 32);
+        try {
+          doc.addImage(annDataUrl, detectPdfImgFormat(annDataUrl), xCursor, y, 42, 32);
+        } catch {
+          // ignore
+        }
       }
       y += 35;
     } else {

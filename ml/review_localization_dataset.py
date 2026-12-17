@@ -11,7 +11,7 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -32,7 +32,10 @@ from audit_ground_truth_annotations import (
 
 
 REVIEW_ROOT = PROJECT_ROOT / "reports" / "annotation_review"
-TARGET_CLASSES = ("broken_end", "hole")
+LEGACY_V001_CLASSES = ("broken_end", "hole")
+TARGET_CLASSES = ("broken_end", "hole", "oil_spot")
+SUPPORTED_REVIEW_SCOPES = (LEGACY_V001_CLASSES, TARGET_CLASSES)
+DEFAULT_DHASH_THRESHOLD = 4
 BOX_COLORS = {
     0: "#00a8ff",
     1: "#ff3b30",
@@ -64,6 +67,27 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_dhash(image: Image.Image, hash_size: int = 8) -> str:
+    resized = image.convert("L").resize(
+        (hash_size + 1, hash_size), Image.Resampling.BILINEAR
+    )
+    pixels = list(resized.getdata())
+    diff_bits = 0
+    bit_idx = 0
+    for row in range(hash_size):
+        row_start = row * (hash_size + 1)
+        for col in range(hash_size):
+            if pixels[row_start + col] > pixels[row_start + col + 1]:
+                diff_bits |= 1 << bit_idx
+            bit_idx += 1
+    hex_digits = (hash_size * hash_size + 3) // 4
+    return f"{diff_bits:0{hex_digits}x}"
+
+
+def dhash_distance(left_hex: str, right_hex: str) -> int:
+    return (int(left_hex, 16) ^ int(right_hex, 16)).bit_count()
 
 
 def relative_path(path: Path) -> str:
@@ -133,9 +157,12 @@ def _source_group_for_image(
     return None, "source_group_missing"
 
 
-def discover_dataset() -> Tuple[dict, List[str], List[dict], List[dict], List[dict]]:
+def discover_dataset(
+    target_classes: Iterable[str] = TARGET_CLASSES,
+) -> Tuple[dict, List[str], List[dict], List[dict], List[dict]]:
     global _DATASET_CONTENT_FINGERPRINT
     _DATASET_CONTENT_FINGERPRINT = None
+    active_target_classes = tuple(target_classes)
     data_yaml = DATASET_ROOT / "data.yaml"
     config, class_names = load_names(data_yaml)
     if not SOURCE_GROUPS_PATH.is_file():
@@ -143,12 +170,12 @@ def discover_dataset() -> Tuple[dict, List[str], List[dict], List[dict], List[di
     source_index, bdfd_report, _raw_root = load_source_maps()
     target_ids = {
         class_name: class_names.index(class_name)
-        for class_name in TARGET_CLASSES
+        for class_name in active_target_classes
         if class_name in class_names
     }
-    if set(target_ids) != set(TARGET_CLASSES):
+    if set(target_ids) != set(active_target_classes):
         raise ValueError(
-            f"Dataset is missing required review classes {TARGET_CLASSES}; "
+            f"Dataset is missing required review classes {active_target_classes}; "
             f"found {class_names}"
         )
 
@@ -225,6 +252,8 @@ def discover_dataset() -> Tuple[dict, List[str], List[dict], List[dict], List[di
                 with Image.open(image_path) as local_opened, Image.open(source_image) as source_opened:
                     local_size = local_opened.size
                     source_size = source_opened.size
+                    image_dhash = compute_dhash(local_opened)
+                    source_dhash = compute_dhash(source_opened)
             except OSError as error:
                 issues.append(
                     {
@@ -258,6 +287,8 @@ def discover_dataset() -> Tuple[dict, List[str], List[dict], List[dict], List[di
                 "width": local_size[0],
                 "height": local_size[1],
                 "boxes": boxes,
+                "image_dhash": image_dhash,
+                "source_dhash": source_dhash,
             }
             try:
                 record["image_sha256"] = sha256_file(image_path)
@@ -291,7 +322,7 @@ def discover_dataset() -> Tuple[dict, List[str], List[dict], List[dict], List[di
     annotations = []
     for record in records:
         for box in record["boxes"]:
-            if box["class_name"] not in TARGET_CLASSES:
+            if box["class_name"] not in active_target_classes:
                 continue
             annotations.append(
                 {
@@ -340,14 +371,63 @@ def normal_source_inventory() -> List[dict]:
     return rows
 
 
-def build_duplicate_cases(records: List[dict]) -> Tuple[List[dict], List[dict]]:
+def build_duplicate_cases(
+    records: List[dict],
+    known_pairs: Iterable[Tuple[str, str]] = KNOWN_NEAR_DUPLICATE_PAIRS,
+    dhash_threshold: int = DEFAULT_DHASH_THRESHOLD,
+    include_hash_duplicates: bool = True,
+) -> Tuple[List[dict], List[dict]]:
     unique_by_source_name = defaultdict(dict)
     for record in records:
         unique_by_source_name[record["source_filename"].casefold()][record["image_id"]] = record
 
     cases = []
+    cases_by_unordered_key = {}
     issues = []
-    for left_name, right_name in KNOWN_NEAR_DUPLICATE_PAIRS:
+
+    def upsert_case(
+        left: dict,
+        right: dict,
+        reason: str,
+        *,
+        same_source_group: Optional[str] = None,
+        exact_sha256: bool = False,
+        min_dhash_distance: Optional[int] = None,
+    ) -> None:
+        unordered_key = frozenset((left["image_id"], right["image_id"]))
+        existing = cases_by_unordered_key.get(unordered_key)
+        if existing is not None:
+            reasons = set(existing.setdefault("match_reasons", []))
+            reasons.add(reason)
+            existing["match_reasons"] = sorted(reasons)
+            if same_source_group and not existing.get("same_source_group"):
+                existing["same_source_group"] = same_source_group
+            if exact_sha256:
+                existing["exact_sha256"] = True
+            if min_dhash_distance is not None:
+                prev = existing.get("dhash_distance")
+                existing["dhash_distance"] = (
+                    min_dhash_distance if prev is None else min(prev, min_dhash_distance)
+                )
+            return
+
+        pair_id = hashlib.sha256(
+            f"{left['image_id']}|{right['image_id']}".encode("utf-8")
+        ).hexdigest()[:20]
+        case = {
+            "pair_id": pair_id,
+            "left": left,
+            "right": right,
+            "match_reasons": [reason],
+            "exact_sha256": exact_sha256,
+            "dhash_distance": min_dhash_distance,
+        }
+        if same_source_group:
+            case["same_source_group"] = same_source_group
+        cases_by_unordered_key[unordered_key] = case
+        cases.append(case)
+
+    for left_name, right_name in known_pairs:
         left_records = list(unique_by_source_name.get(left_name.casefold(), {}).values())
         right_records = list(unique_by_source_name.get(right_name.casefold(), {}).values())
         if len(left_records) != 1 or len(right_records) != 1:
@@ -360,16 +440,17 @@ def build_duplicate_cases(records: List[dict]) -> Tuple[List[dict], List[dict]]:
             continue
         left = left_records[0]
         right = right_records[0]
-        pair_id = hashlib.sha256(
-            f"{left['image_id']}|{right['image_id']}".encode("utf-8")
-        ).hexdigest()[:20]
-        cases.append({
-            "pair_id": pair_id,
-            "left": left,
-            "right": right,
-        })
+        same_sha = (
+            left.get("source_sha256") == right.get("source_sha256")
+            or left.get("image_sha256") == right.get("image_sha256")
+        )
+        upsert_case(
+            left,
+            right,
+            "known_near_duplicate",
+            exact_sha256=same_sha,
+        )
 
-    seen = {case["pair_id"] for case in cases}
     by_group = defaultdict(list)
     for record in records:
         by_group[record["source_group"]].append(record)
@@ -383,18 +464,66 @@ def build_duplicate_cases(records: List[dict]) -> Tuple[List[dict], List[dict]]:
             for right in ordered[left_index + 1:]:
                 if left["split"] == right["split"]:
                     continue
-                pair_id = hashlib.sha256(
-                    f"{left['image_id']}|{right['image_id']}".encode("utf-8")
-                ).hexdigest()[:20]
-                if pair_id in seen:
+                same_sha = (
+                    left.get("source_sha256") == right.get("source_sha256")
+                    or left.get("image_sha256") == right.get("image_sha256")
+                )
+                upsert_case(
+                    left,
+                    right,
+                    "same_source_group",
+                    same_source_group=group_id,
+                    exact_sha256=same_sha,
+                )
+
+    if include_hash_duplicates and len(records) >= 2:
+        ordered_records = sorted(records, key=lambda item: item["image_id"])
+        prepared = []
+        for rec in ordered_records:
+            src_hash_hex = rec.get("source_dhash")
+            img_hash_hex = rec.get("image_dhash")
+            prepared.append(
+                (
+                    rec,
+                    int(src_hash_hex, 16) if isinstance(src_hash_hex, str) and src_hash_hex else None,
+                    int(img_hash_hex, 16) if isinstance(img_hash_hex, str) and img_hash_hex else None,
+                )
+            )
+        for left_idx, (left, left_src_dh, left_img_dh) in enumerate(prepared):
+            left_split = left["split"]
+            left_src_sha = left.get("source_sha256")
+            left_img_sha = left.get("image_sha256")
+            for right, right_src_dh, right_img_dh in prepared[left_idx + 1:]:
+                if left_split == right["split"]:
                     continue
-                seen.add(pair_id)
-                cases.append({
-                    "pair_id": pair_id,
-                    "left": left,
-                    "right": right,
-                    "same_source_group": group_id,
-                })
+                same_src_sha = bool(left_src_sha and left_src_sha == right.get("source_sha256"))
+                same_img_sha = bool(left_img_sha and left_img_sha == right.get("image_sha256"))
+                exact_sha = same_src_sha or same_img_sha
+
+                distances = []
+                if left_src_dh is not None and right_src_dh is not None:
+                    distances.append((left_src_dh ^ right_src_dh).bit_count())
+                if left_img_dh is not None and right_img_dh is not None:
+                    distances.append((left_img_dh ^ right_img_dh).bit_count())
+                min_dist = min(distances) if distances else None
+
+                if exact_sha:
+                    upsert_case(
+                        left,
+                        right,
+                        "sha256_exact",
+                        exact_sha256=True,
+                        min_dhash_distance=min_dist,
+                    )
+                elif min_dist is not None and min_dist <= dhash_threshold:
+                    upsert_case(
+                        left,
+                        right,
+                        "dhash_near_duplicate",
+                        exact_sha256=False,
+                        min_dhash_distance=min_dist,
+                    )
+
     return cases, issues
 
 
@@ -415,6 +544,10 @@ def sidecar_paths(version: str) -> Tuple[Path, Path, Path]:
 
 def duplicate_sidecar_path(version: str) -> Path:
     return version_directory(version) / "duplicate_decisions.jsonl"
+
+
+def added_sidecar_path(version: str) -> Path:
+    return version_directory(version) / "added_annotations.jsonl"
 
 
 def dataset_fingerprint() -> dict:
@@ -459,15 +592,20 @@ def latest_events(path: Path, key_name: str) -> Dict[str, dict]:
     return latest
 
 
-def prepare_review_workspace(version: str) -> Tuple[Path, dict]:
+def prepare_review_workspace(
+    version: str,
+    target_classes: Iterable[str] = TARGET_CLASSES,
+) -> Tuple[Path, dict]:
     directory, manifest_path, _annotation_path = sidecar_paths(version)
+    active_scope = list(target_classes)
     expected = {
-        "schema_version": 1,
+        "schema_version": 2 if tuple(active_scope) == TARGET_CLASSES else 1,
         "review_version": version,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "dataset_fingerprint": dataset_fingerprint(),
         "class_names": load_names(DATASET_ROOT / "data.yaml")[1],
-        "review_scope": list(TARGET_CLASSES),
+        "review_scope": active_scope,
+        "dhash_threshold": DEFAULT_DHASH_THRESHOLD,
         "normal_source_inventory": normal_source_inventory(),
     }
     if directory.exists():
@@ -480,10 +618,12 @@ def prepare_review_workspace(version: str) -> Tuple[Path, dict]:
                 f"Review workspace is incomplete; refusing to overwrite or repair it: {directory}"
             )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_scope = tuple(manifest.get("review_scope") or ())
         if (
-            manifest.get("schema_version") != expected["schema_version"]
+            manifest.get("schema_version") not in (1, 2)
             or manifest.get("review_version") != version
             or manifest.get("dataset_fingerprint") != expected["dataset_fingerprint"]
+            or manifest_scope not in SUPPORTED_REVIEW_SCOPES
         ):
             raise ValueError(
                 "Review workspace does not match the current dataset or source manifests."
@@ -503,11 +643,27 @@ def prepare_review_workspace(version: str) -> Tuple[Path, dict]:
     return directory, expected
 
 
-def append_event(version: str, reviewer: str, event: dict, duplicate: bool = False) -> dict:
+def append_event(
+    version: str,
+    reviewer: str,
+    event: dict,
+    duplicate: bool = False,
+    added: bool = False,
+) -> dict:
+    if duplicate and added:
+        raise ValueError("Event cannot be both duplicate and added.")
     directory, _manifest = prepare_review_workspace(version)
-    path = duplicate_sidecar_path(version) if duplicate else sidecar_paths(version)[2]
-    latest = latest_events(path, "pair_id" if duplicate else "annotation_id")
-    key_name = "pair_id" if duplicate else "annotation_id"
+    if duplicate:
+        path = duplicate_sidecar_path(version)
+        key_name = "pair_id"
+    elif added:
+        path = added_sidecar_path(version)
+        key_name = "added_annotation_id"
+    else:
+        path = sidecar_paths(version)[2]
+        key_name = "annotation_id"
+
+    latest = latest_events(path, key_name)
     key = event[key_name]
     previous = latest.get(key)
     event["event_id"] = str(uuid.uuid4())
@@ -523,23 +679,122 @@ def append_event(version: str, reviewer: str, event: dict, duplicate: bool = Fal
     return event
 
 
-def _draw_boxes(image: Image.Image, record: dict, selected_line: Optional[int] = None) -> Image.Image:
+def _effective_box_state(
+    record: dict,
+    box: dict,
+    annotation_events: Optional[Dict[str, dict]],
+    class_names: Optional[List[str]],
+) -> Tuple[dict, str]:
+    if not annotation_events:
+        return box, f"{box['class_name']} [line {box['line_number']}]"
+    aid = annotation_id(record["image_id"], box)
+    event = annotation_events.get(aid)
+    if not event:
+        return box, f"{box['class_name']} [line {box['line_number']}]"
+
+    decision = event.get("decision")
+    resolution = event.get("resolution")
+    if decision == "incorrect" and resolution == "remove":
+        return {**box, "_removed": True}, f"REMOVED {box['class_name']} [line {box['line_number']}]"
+
+    effective_class_id = box["class_id"]
+    effective_class_name = box["class_name"]
+    if isinstance(event.get("corrected_class_id"), int) and event.get("corrected_class_name"):
+        effective_class_id = event["corrected_class_id"]
+        effective_class_name = event["corrected_class_name"]
+    elif class_names and isinstance(event.get("corrected_class_id"), int):
+        cid = event["corrected_class_id"]
+        if 0 <= cid < len(class_names):
+            effective_class_id = cid
+            effective_class_name = class_names[cid]
+
+    if decision == "incorrect" and resolution == "replace" and isinstance(
+        event.get("corrected_coordinates"), dict
+    ):
+        coords = event["corrected_coordinates"]
+        tag = (
+            f"{box['class_name']}->{effective_class_name}"
+            if effective_class_name != box["class_name"]
+            else effective_class_name
+        )
+        return (
+            {
+                **box,
+                "class_id": effective_class_id,
+                "class_name": effective_class_name,
+                "cx": float(coords["cx"]),
+                "cy": float(coords["cy"]),
+                "width": float(coords["width"]),
+                "height": float(coords["height"]),
+            },
+            f"{tag} [line {box['line_number']} edited]",
+        )
+
+    if decision == "incorrect" and resolution == "reassign":
+        return (
+            {
+                **box,
+                "class_id": effective_class_id,
+                "class_name": effective_class_name,
+            },
+            f"{box['class_name']}->{effective_class_name} [line {box['line_number']}]",
+        )
+
+    suffix = " ok" if decision == "correct" else (" ?" if decision == "uncertain" else "")
+    return box, f"{box['class_name']} [line {box['line_number']}{suffix}]"
+
+
+def _draw_boxes(
+    image: Image.Image,
+    record: dict,
+    selected_line: Optional[int] = None,
+    annotation_events: Optional[Dict[str, dict]] = None,
+    added_events: Optional[Dict[str, dict]] = None,
+    class_names: Optional[List[str]] = None,
+) -> Image.Image:
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default()
     width, height = image.size
+
     for box in record["boxes"]:
-        x1 = (box["cx"] - box["width"] / 2) * width
-        y1 = (box["cy"] - box["height"] / 2) * height
-        x2 = (box["cx"] + box["width"] / 2) * width
-        y2 = (box["cy"] + box["height"] / 2) * height
-        color = BOX_COLORS.get(box["class_id"], "#ffcc00")
+        effective_box, label = _effective_box_state(
+            record, box, annotation_events, class_names
+        )
+        x1 = (effective_box["cx"] - effective_box["width"] / 2) * width
+        y1 = (effective_box["cy"] - effective_box["height"] / 2) * height
+        x2 = (effective_box["cx"] + effective_box["width"] / 2) * width
+        y2 = (effective_box["cy"] + effective_box["height"] / 2) * height
+        is_removed = bool(effective_box.get("_removed"))
+        color = "#6b7280" if is_removed else BOX_COLORS.get(effective_box["class_id"], "#ffcc00")
         line_width = 4 if box["line_number"] == selected_line else 2
         draw.rectangle((x1, y1, x2, y2), outline=color, width=line_width)
-        label = f"{box['class_name']} [line {box['line_number']}]"
         text_bounds = draw.textbbox((max(0, x1), max(0, y1)), label, font=font)
         draw.rectangle(text_bounds, fill=color)
         draw.text((max(0, x1), max(0, y1)), label, fill="black", font=font)
+
+    if added_events:
+        for added in added_events.values():
+            if added.get("image_id") != record["image_id"]:
+                continue
+            if added.get("decision") == "remove":
+                continue
+            coords = added.get("coordinates") or {}
+            if not all(k in coords for k in ("cx", "cy", "width", "height")):
+                continue
+            x1 = (float(coords["cx"]) - float(coords["width"]) / 2) * width
+            y1 = (float(coords["cy"]) - float(coords["height"]) / 2) * height
+            x2 = (float(coords["cx"]) + float(coords["width"]) / 2) * width
+            y2 = (float(coords["cy"]) + float(coords["height"]) / 2) * height
+            cid = int(added.get("class_id", 0))
+            color = BOX_COLORS.get(cid, "#ffcc00")
+            draw.rectangle((x1, y1, x2, y2), outline=color, width=3)
+            suffix = "?" if added.get("decision") == "uncertain" else "+"
+            label = f"ADDED{suffix} {added.get('class_name', cid)}"
+            text_bounds = draw.textbbox((max(0, x1), max(0, y1)), label, font=font)
+            draw.rectangle(text_bounds, fill=color)
+            draw.text((max(0, x1), max(0, y1)), label, fill="black", font=font)
+
     return image
 
 
@@ -561,7 +816,9 @@ def print_check(
     cases: List[dict],
     issues: List[dict],
     pair_issues: List[dict],
+    target_classes: Iterable[str] = TARGET_CLASSES,
 ) -> bool:
+    active_classes = tuple(target_classes)
     per_split_class = Counter(
         (item["record"]["split"], item["box"]["class_name"])
         for item in annotations
@@ -569,14 +826,20 @@ def print_check(
     print(f"Source-mapped dataset images inspected: {len(records)}")
     print(f"Target annotation boxes: {len(annotations)}")
     for split in SPLITS:
-        for class_name in TARGET_CLASSES:
+        for class_name in active_classes:
             print(f"{split}/{class_name}: {per_split_class[(split, class_name)]}")
     print(f"Duplicate pairs resolved for human review: {len(cases)}")
     for case in cases:
         left, right = case["left"], case["right"]
+        reasons = ",".join(case.get("match_reasons", [])) or "matched"
+        dist_info = (
+            f" dhash={case['dhash_distance']}"
+            if case.get("dhash_distance") is not None
+            else ""
+        )
         print(
             f"  {left['source_filename']} [{left['split']}] <-> "
-            f"{right['source_filename']} [{right['split']}]"
+            f"{right['source_filename']} [{right['split']}] ({reasons}{dist_info})"
         )
     inventory = normal_source_inventory()
     print("Normal-source folder inventory:")
@@ -596,6 +859,8 @@ class ReviewApplication:
         records: List[dict],
         annotations: List[dict],
         cases: List[dict],
+        target_classes: Iterable[str] = TARGET_CLASSES,
+        class_names: Optional[List[str]] = None,
     ):
         import tkinter as tk
         from tkinter import ttk
@@ -610,8 +875,13 @@ class ReviewApplication:
         self.records = records
         self.annotations = annotations
         self.cases = cases
+        self.target_classes = tuple(target_classes)
+        self.class_names = list(class_names) if class_names else list(self.target_classes)
         self.annotation_events = latest_events(
             sidecar_paths(version)[2], "annotation_id"
+        )
+        self.added_events = latest_events(
+            added_sidecar_path(version), "added_annotation_id"
         )
         self.duplicate_events = latest_events(
             duplicate_sidecar_path(version), "pair_id"
@@ -628,7 +898,7 @@ class ReviewApplication:
         self._duplicate_resize_pending = False
 
         root.title(f"LoomSight annotation review — {version}")
-        root.geometry("1100x680")
+        root.geometry("1150x720")
         root.minsize(850, 560)
         root.resizable(True, True)
         self.tabs = ttk.Notebook(root)
@@ -650,7 +920,7 @@ class ReviewApplication:
         self.annotation_status = ttk.Label(frame, anchor="w")
         self.annotation_status.pack(side="top", fill="x")
         self.annotation_details = ttk.Label(
-            frame, anchor="w", justify="left", wraplength=1000
+            frame, anchor="w", justify="left", wraplength=1050
         )
         self.annotation_details.pack(side="top", fill="x", pady=(4, 8))
 
@@ -679,6 +949,16 @@ class ReviewApplication:
         ttk.Button(
             navigation, text="Next", command=lambda: self._move_annotation(1)
         ).pack(side="left", padx=(4, 0))
+        ttk.Label(navigation, text="Target class:").pack(side="left", padx=(12, 4))
+        self.target_class = self.tk.StringVar(value="")
+        self.target_class_select = ttk.Combobox(
+            navigation,
+            textvariable=self.target_class,
+            values=list(self.target_classes),
+            state="readonly",
+            width=14,
+        )
+        self.target_class_select.pack(side="left")
         self.annotation_feedback = ttk.Label(navigation, anchor="e")
         self.annotation_feedback.pack(side="right", fill="x", expand=True)
 
@@ -694,6 +974,11 @@ class ReviewApplication:
         ).pack(side="left", padx=4)
         ttk.Button(
             decisions,
+            text="Reassign Class",
+            command=lambda: self._save_annotation("reassign"),
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            decisions,
             text="Incorrect: Remove Annotation",
             command=lambda: self._save_annotation("remove"),
         ).pack(side="left", padx=4)
@@ -703,13 +988,41 @@ class ReviewApplication:
             command=lambda: self._save_annotation("uncertain"),
         ).pack(side="left", padx=4)
 
+        additions = ttk.Frame(controls)
+        additions.pack(fill="x", pady=(4, 0))
+        ttk.Button(
+            additions,
+            text="Add Missing Box",
+            command=self._add_missing_box,
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            additions,
+            text="Clear Draft",
+            command=self._clear_draft,
+        ).pack(side="left", padx=4)
+        ttk.Label(additions, text="Added boxes on image:").pack(side="left", padx=(12, 4))
+        self.selected_added_box = self.tk.StringVar(value="")
+        self.added_box_select = ttk.Combobox(
+            additions,
+            textvariable=self.selected_added_box,
+            values=[],
+            state="readonly",
+            width=28,
+        )
+        self.added_box_select.pack(side="left")
+        ttk.Button(
+            additions,
+            text="Remove Added Box",
+            command=self._remove_added_box,
+        ).pack(side="left", padx=4)
+
     def _build_duplicate_tab(self):
         ttk = self.ttk
         frame = self.duplicate_tab
         self.duplicate_status = ttk.Label(frame, anchor="w")
         self.duplicate_status.pack(side="top", fill="x")
         self.duplicate_details = ttk.Label(
-            frame, anchor="w", justify="left", wraplength=1000
+            frame, anchor="w", justify="left", wraplength=1050
         )
         self.duplicate_details.pack(side="top", fill="x", pady=(4, 8))
         image_frame = ttk.Frame(frame)
@@ -789,7 +1102,14 @@ class ReviewApplication:
         record, box = item["record"], item["box"]
         with Image.open(record["source_image"]) as opened:
             clean = opened.convert("RGB")
-        overlay = _draw_boxes(clean.copy(), record, box["line_number"])
+        overlay = _draw_boxes(
+            clean.copy(),
+            record,
+            box["line_number"],
+            annotation_events=self.annotation_events,
+            added_events=self.added_events,
+            class_names=self.class_names,
+        )
         self.clean_photo, _scale, _size = self._photo(self.clean_canvas, clean)
         self.overlay_photo, self.annotation_scale, self.overlay_size = self._photo(
             self.overlay_canvas, overlay
@@ -849,6 +1169,26 @@ class ReviewApplication:
     def _current_annotation(self):
         return self.annotations[self.annotation_index]
 
+    def _added_boxes_for_image(self, image_id: str) -> List[dict]:
+        return [
+            event
+            for event in self.added_events.values()
+            if event.get("image_id") == image_id and event.get("decision") != "remove"
+        ]
+
+    def _refresh_added_box_selector(self, image_id: str):
+        items = self._added_boxes_for_image(image_id)
+        options = [
+            f"{ev['added_annotation_id']} ({ev['class_name']})"
+            for ev in items
+        ]
+        self.added_box_select.configure(values=options)
+        if options:
+            if self.selected_added_box.get() not in options:
+                self.selected_added_box.set(options[0])
+        else:
+            self.selected_added_box.set("")
+
     def render_annotation(self):
         if not self.annotations:
             self.annotation_status.configure(text="No target annotations found.")
@@ -859,17 +1199,41 @@ class ReviewApplication:
         self._render_annotation_images()
 
         latest = self.annotation_events.get(item["annotation_id"])
-        draft_status = " | Replacement box draft not yet saved" if self.pending_box else ""
+        active_class = (
+            latest.get("corrected_class_name")
+            if latest and latest.get("corrected_class_name")
+            else box["class_name"]
+        )
+        if active_class in self.target_classes:
+            self.target_class.set(active_class)
+        else:
+            self.target_class.set(self.target_classes[0])
+
+        self._refresh_added_box_selector(record["image_id"])
+        added_count = len(self._added_boxes_for_image(record["image_id"]))
+
+        draft_status = (
+            f" | Draft box cx={self.pending_box['cx']:.4f} cy={self.pending_box['cy']:.4f} "
+            f"w={self.pending_box['width']:.4f} h={self.pending_box['height']:.4f}"
+            if self.pending_box
+            else ""
+        )
         prior = (
-            f"Latest decision: {latest['decision']} "
-            f"(revision {latest['revision']}, reviewer {latest['reviewer']})"
-            if latest else "Not yet reviewed"
+            f"Latest decision: {latest['decision']}/{latest.get('resolution', '')}"
+            + (
+                f" -> {latest['corrected_class_name']}"
+                if latest.get("corrected_class_name")
+                else ""
+            )
+            + f" (revision {latest['revision']}, reviewer {latest['reviewer']})"
+            if latest
+            else "Not yet reviewed"
         )
         coords = coordinates(box)
         self.annotation_status.configure(
             text=(
                 f"Annotation {self.annotation_index + 1}/{len(self.annotations)} | "
-                f"{prior}{draft_status}"
+                f"{prior} | Added on image: {added_count}{draft_status}"
             )
         )
         self.annotation_details.configure(
@@ -879,7 +1243,7 @@ class ReviewApplication:
                 f"YOLO xywhn: {coords}\n"
                 f"Source path: {relative_path(record['source_image'])}\n"
                 f"Dataset image: {record['image_id']} | label: {relative_path(record['label_path'])}\n"
-                "Drag on the overlay to draw a replacement box; original files remain unchanged."
+                "Drag on the overlay to draw a replacement or missing box; choose Target class to reassign or add."
             )
         )
         self.annotation_feedback.configure(text="")
@@ -926,7 +1290,10 @@ class ReviewApplication:
         start_x, start_y = self.drag_origin
         self.drag_origin = None
         self.drag_rectangle = None
-        image_width, image_height = self._current_annotation()["record"]["width"], self._current_annotation()["record"]["height"]
+        image_width, image_height = (
+            self._current_annotation()["record"]["width"],
+            self._current_annotation()["record"]["height"],
+        )
         scale = self.annotation_scale
         x1 = max(0.0, min(image_width, min(start_x, event.x) / scale))
         y1 = max(0.0, min(image_height, min(start_y, event.y) / scale))
@@ -944,12 +1311,52 @@ class ReviewApplication:
         self.pending_boxes[self._current_annotation()["annotation_id"]] = self.pending_box
         self.render_annotation()
 
+    def _clear_draft(self):
+        if not self.annotations:
+            return
+        item = self._current_annotation()
+        self.pending_boxes.pop(item["annotation_id"], None)
+        self.pending_box = None
+        self.render_annotation()
+        self.annotation_feedback.configure(text="Draft box cleared.")
+
+    def _resolve_selected_class(self, fallback_name: str) -> Tuple[int, str]:
+        selected_name = self.target_class.get().strip() or fallback_name
+        if selected_name not in self.class_names:
+            raise ValueError(f"Unsupported class: {selected_name}")
+        return self.class_names.index(selected_name), selected_name
+
     def _save_annotation(self, action: str):
         item = self._current_annotation()
         box = item["box"]
-        if action == "replace" and not self.pending_box:
+        try:
+            selected_class_id, selected_class_name = self._resolve_selected_class(
+                box["class_name"]
+            )
+        except ValueError as error:
+            self.annotation_feedback.configure(text=str(error))
+            return
+
+        if action == "correct":
+            if self.pending_box:
+                self.annotation_feedback.configure(
+                    text="Clear draft box or use Replace instead of Correct."
+                )
+                return
+            if selected_class_name != box["class_name"]:
+                self.annotation_feedback.configure(
+                    text="Target class changed; click Reassign Class or Incorrect: Use Replacement Box."
+                )
+                return
+        elif action == "replace" and not self.pending_box:
             self.annotation_feedback.configure(text="Draw a replacement box first.")
             return
+        elif action == "reassign" and selected_class_name == box["class_name"]:
+            self.annotation_feedback.configure(
+                text="Choose a different Target class before clicking Reassign Class."
+            )
+            return
+
         decision = "uncertain" if action == "uncertain" else (
             "correct" if action == "correct" else "incorrect"
         )
@@ -957,10 +1364,16 @@ class ReviewApplication:
             "correct": "keep",
             "uncertain": "undecided",
             "replace": "replace",
+            "reassign": "reassign",
             "remove": "remove",
         }[action]
+
+        class_changed = (
+            action in ("replace", "reassign")
+            and selected_class_name != box["class_name"]
+        )
         event = {
-            "schema_version": 1,
+            "schema_version": 2 if (class_changed or action == "reassign") else 1,
             "annotation_id": item["annotation_id"],
             "image_id": item["record"]["image_id"],
             "label_path": relative_path(item["record"]["label_path"]),
@@ -978,6 +1391,8 @@ class ReviewApplication:
             "decision": decision,
             "resolution": resolution,
             "corrected_coordinates": self.pending_box if action == "replace" else None,
+            "corrected_class_id": selected_class_id if class_changed else None,
+            "corrected_class_name": selected_class_name if class_changed else None,
         }
         try:
             saved = append_event(self.version, self.reviewer, event)
@@ -991,6 +1406,102 @@ class ReviewApplication:
             self.annotation_index += 1
         self.render_annotation()
         self.annotation_feedback.configure(text=f"Saved revision {saved['revision']}.")
+
+    def _add_missing_box(self):
+        if not self.annotations:
+            return
+        if not self.pending_box:
+            self.annotation_feedback.configure(
+                text="Draw the missing box on the overlay canvas first."
+            )
+            return
+        item = self._current_annotation()
+        record = item["record"]
+        try:
+            selected_class_id, selected_class_name = self._resolve_selected_class(
+                item["box"]["class_name"]
+            )
+        except ValueError as error:
+            self.annotation_feedback.configure(text=str(error))
+            return
+        if selected_class_name not in self.target_classes:
+            self.annotation_feedback.configure(
+                text=f"Class {selected_class_name} is not in review scope."
+            )
+            return
+
+        added_id = f"add-{uuid.uuid4().hex[:16]}"
+        event = {
+            "schema_version": 2,
+            "added_annotation_id": added_id,
+            "image_id": record["image_id"],
+            "label_path": relative_path(record["label_path"]),
+            "source_path": relative_path(record["source_image"]),
+            "source_filename": record["source_filename"],
+            "source_group": record["source_group"],
+            "image_sha256": record["image_sha256"],
+            "label_sha256": record["label_sha256"],
+            "source_sha256": record["source_sha256"],
+            "split": record["split"],
+            "class_id": selected_class_id,
+            "class_name": selected_class_name,
+            "coordinates": dict(self.pending_box),
+            "decision": "add",
+            "resolution": "add",
+        }
+        try:
+            saved = append_event(self.version, self.reviewer, event, added=True)
+        except (OSError, ValueError) as error:
+            self.annotation_feedback.configure(text=f"Save failed: {error}")
+            return
+        self.added_events[added_id] = saved
+        self.pending_boxes.pop(item["annotation_id"], None)
+        self.pending_box = None
+        self.render_annotation()
+        self.annotation_feedback.configure(
+            text=f"Added {selected_class_name} box ({added_id})."
+        )
+
+    def _remove_added_box(self):
+        if not self.annotations:
+            return
+        selected = self.selected_added_box.get().strip()
+        if not selected:
+            self.annotation_feedback.configure(text="No added box selected to remove.")
+            return
+        added_id = selected.split(" ", 1)[0]
+        existing = self.added_events.get(added_id)
+        if not existing:
+            self.annotation_feedback.configure(text=f"Added box not found: {added_id}")
+            return
+        removal_event = {
+            "schema_version": 2,
+            "added_annotation_id": added_id,
+            "image_id": existing["image_id"],
+            "label_path": existing["label_path"],
+            "source_path": existing["source_path"],
+            "source_filename": existing["source_filename"],
+            "source_group": existing["source_group"],
+            "image_sha256": existing["image_sha256"],
+            "label_sha256": existing["label_sha256"],
+            "source_sha256": existing["source_sha256"],
+            "split": existing["split"],
+            "class_id": existing["class_id"],
+            "class_name": existing["class_name"],
+            "coordinates": existing["coordinates"],
+            "decision": "remove",
+            "resolution": "remove",
+        }
+        try:
+            saved = append_event(self.version, self.reviewer, removal_event, added=True)
+        except (OSError, ValueError) as error:
+            self.annotation_feedback.configure(text=f"Save failed: {error}")
+            return
+        self.added_events[added_id] = saved
+        self.render_annotation()
+        self.annotation_feedback.configure(
+            text=f"Removed added box {added_id} (revision {saved['revision']})."
+        )
 
     def _move_annotation(self, offset: int):
         if not self.annotations:
@@ -1013,8 +1524,13 @@ class ReviewApplication:
             f"(revision {latest['revision']})"
             if latest else "Not reviewed"
         )
+        reasons = ", ".join(case.get("match_reasons", [])) or "matched"
+        dhash_dist = case.get("dhash_distance")
+        dhash_text = f" | dHash distance: {dhash_dist}" if dhash_dist is not None else ""
+        left_sha = left.get("source_sha256") or sha256_file(left["source_image"])
+        right_sha = right.get("source_sha256") or sha256_file(right["source_image"])
         self.duplicate_status.configure(
-            text=f"Pair {self.duplicate_index + 1}/{len(self.cases)} | {status}"
+            text=f"Pair {self.duplicate_index + 1}/{len(self.cases)} | {status} | {reasons}{dhash_text}"
         )
         self.duplicate_details.configure(
             text=(
@@ -1024,9 +1540,8 @@ class ReviewApplication:
                 f"{right['source_group']} | {right['image_id']}\n"
                 f"Source paths: {relative_path(left['source_image'])}  <->  "
                 f"{relative_path(right['source_image'])}\n"
-                f"SHA-256: {sha256_file(left['source_image'])}  <->  "
-                f"{sha256_file(right['source_image'])}\n"
-                "A hash difference does not establish whether these are separate scenes."
+                f"SHA-256: {left_sha}  <->  {right_sha}\n"
+                "Exact SHA-256 duplicates must share a split; perceptual matches require human confirmation."
             )
         )
         self.duplicate_feedback.configure(text="")
@@ -1035,6 +1550,20 @@ class ReviewApplication:
     def _save_duplicate(self, decision: str):
         case = self.cases[self.duplicate_index]
         left, right = case["left"], case["right"]
+        left_src_sha = left.get("source_sha256")
+        right_src_sha = right.get("source_sha256")
+        left_img_sha = left.get("image_sha256")
+        right_img_sha = right.get("image_sha256")
+        exact_sha = bool(
+            case.get("exact_sha256")
+            or (left_src_sha and left_src_sha == right_src_sha)
+            or (left_img_sha and left_img_sha == right_img_sha)
+        )
+        if decision == "different_scenes" and exact_sha:
+            self.duplicate_feedback.configure(
+                text="Exact SHA-256 duplicates cannot be placed in different splits; choose Same Scene."
+            )
+            return
         group_split = self.group_split.get() if decision == "same_scene" else None
         if decision == "same_scene" and group_split not in SPLITS:
             self.duplicate_feedback.configure(
@@ -1042,17 +1571,22 @@ class ReviewApplication:
             )
             return
         event = {
-            "schema_version": 1,
+            "schema_version": 2 if case.get("match_reasons") else 1,
             "pair_id": case["pair_id"],
             "decision": decision,
             "group_split": group_split,
+            "match_reasons": case.get("match_reasons", []),
+            "dhash_distance": case.get("dhash_distance"),
+            "exact_sha256": exact_sha,
             "left": {
                 "image_id": left["image_id"],
                 "source_filename": left["source_filename"],
                 "source_path": relative_path(left["source_image"]),
                 "source_group": left["source_group"],
                 "split": left["split"],
-                "sha256": left["source_sha256"],
+                "sha256": left_src_sha,
+                "image_sha256": left_img_sha,
+                "dhash": left.get("source_dhash"),
             },
             "right": {
                 "image_id": right["image_id"],
@@ -1060,7 +1594,9 @@ class ReviewApplication:
                 "source_path": relative_path(right["source_image"]),
                 "source_group": right["source_group"],
                 "split": right["split"],
-                "sha256": right["source_sha256"],
+                "sha256": right_src_sha,
+                "image_sha256": right_img_sha,
+                "dhash": right.get("source_dhash"),
             },
         }
         try:
@@ -1085,40 +1621,77 @@ class ReviewApplication:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Review all Broken End and Hole boxes without changing source files."
+        description="Review all Broken End, Hole, and Oil Spot boxes without changing source files."
     )
-    parser.add_argument("--version", default="v001", help="Versioned sidecar directory (default: v001).")
+    parser.add_argument(
+        "--version",
+        default="v002",
+        help="Versioned sidecar directory (default: v002; v001 preserves legacy 2-class scope).",
+    )
     parser.add_argument("--reviewer", help="Reviewer name, required to open the GUI.")
     parser.add_argument("--check", action="store_true", help="Run read-only preflight and exit.")
+    parser.add_argument(
+        "--dhash-threshold",
+        type=int,
+        default=DEFAULT_DHASH_THRESHOLD,
+        help=f"Perceptual dHash Hamming distance threshold for cross-split duplicate detection (default: {DEFAULT_DHASH_THRESHOLD}).",
+    )
     args = parser.parse_args()
 
     if not VERSION_PATTERN.fullmatch(args.version):
-        parser.error("--version must look like v001.")
+        parser.error("--version must look like v001 or v002.")
+    if args.dhash_threshold < 0:
+        parser.error("--dhash-threshold cannot be negative.")
     try:
-        _config, _class_names, records, annotations, issues = discover_dataset()
-        cases, pair_issues = build_duplicate_cases(records)
-        if args.check:
-            return 0 if print_check(records, annotations, cases, issues, pair_issues) else 2
-        if not args.reviewer or not args.reviewer.strip():
-            parser.error("--reviewer is required unless --check is used.")
-        if issues or pair_issues:
-            print_check(records, annotations, cases, issues, pair_issues)
-            print("Resolve preflight issues before opening the reviewer.", file=sys.stderr)
-            return 2
         review_directory = version_directory(args.version)
+        active_scope = TARGET_CLASSES
         if review_directory.exists():
             manifest_path = review_directory / "manifest.json"
             if not manifest_path.is_file():
                 raise FileExistsError(
                     f"Refusing to use existing unrecognized review directory: {review_directory}"
                 )
-            prepare_review_workspace(args.version)
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            existing_scope = tuple(existing_manifest.get("review_scope") or ())
+            if existing_scope in SUPPORTED_REVIEW_SCOPES:
+                active_scope = existing_scope
+
+        _config, class_names, records, annotations, issues = discover_dataset(
+            target_classes=active_scope
+        )
+        include_hash_dups = active_scope == TARGET_CLASSES
+        cases, pair_issues = build_duplicate_cases(
+            records,
+            dhash_threshold=args.dhash_threshold,
+            include_hash_duplicates=include_hash_dups,
+        )
+        if args.check:
+            return 0 if print_check(
+                records, annotations, cases, issues, pair_issues, target_classes=active_scope
+            ) else 2
+        if not args.reviewer or not args.reviewer.strip():
+            parser.error("--reviewer is required unless --check is used.")
+        if issues or pair_issues:
+            print_check(
+                records, annotations, cases, issues, pair_issues, target_classes=active_scope
+            )
+            print("Resolve preflight issues before opening the reviewer.", file=sys.stderr)
+            return 2
+        if review_directory.exists():
+            prepare_review_workspace(args.version, target_classes=active_scope)
 
         import tkinter as tk
 
         root = tk.Tk()
         ReviewApplication(
-            root, args.version, args.reviewer.strip(), records, annotations, cases
+            root,
+            args.version,
+            args.reviewer.strip(),
+            records,
+            annotations,
+            cases,
+            target_classes=active_scope,
+            class_names=class_names,
         )
         root.mainloop()
         return 0

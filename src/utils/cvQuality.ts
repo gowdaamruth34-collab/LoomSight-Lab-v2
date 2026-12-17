@@ -267,21 +267,21 @@ export class FrameQualityEvaluator {
       rejectionReasons.push('Fabric covers too little of the inspection box.');
       guidanceMessage =
         fabricCoverage < 0.2
-          ? 'Center the fabric inside the inspection box and move camera closer.'
+          ? 'Positioning incorrect — center the fabric inside the box and move camera closer.'
           : 'Move camera closer so fabric fills the inspection box.';
       guidanceCode = 'LOW_COVERAGE';
       imageCondition = 'Low Coverage';
-      rawStatus = 'adjusting';
+      rawStatus = 'unacceptable';
     } else if (centerOffsetRatio > settings.centerOffsetMax) {
       rejectionReasons.push('Fabric texture is off-center.');
-      guidanceMessage = 'Center the fabric inside the inspection box.';
+      guidanceMessage = 'Positioning incorrect — center the fabric inside the inspection box.';
       guidanceCode = 'OFF_CENTER';
-      rawStatus = 'adjusting';
+      rawStatus = 'unacceptable';
     } else if (sharpness < settings.sharpnessMin || blurScore > settings.blurMax) {
       rejectionReasons.push('Image sharpness is too low (blurry).');
       guidanceMessage =
         fabricCoverage >= 0.72
-          ? 'Camera may be too close — move camera slightly away for clear focus.'
+          ? 'Camera may be too close — move camera slightly farther back for clear focus.'
           : 'Image is blurry — hold steady and adjust camera distance for clarity.';
       guidanceCode = 'BLURRY';
       imageCondition = 'Blurry';
@@ -326,7 +326,7 @@ export class FrameQualityEvaluator {
       readyElapsedMs >= settings.stableDurationMs * 0.65 &&
       settings.autoCaptureEnabled
     ) {
-      guidanceMessage = 'Image quality is good. Capturing your fabric now.';
+      guidanceMessage = 'Positioning and quality acceptable. Capturing fabric now.';
       guidanceCode = 'CAPTURING';
     }
 
@@ -336,7 +336,11 @@ export class FrameQualityEvaluator {
       (lightingUniformity < settings.uniformitySevereMin ||
         brightness < settings.brightnessSevereMin ||
         brightness > settings.brightnessSevereMax ||
-        sharpness < settings.sharpnessSevereMin);
+        sharpness < settings.sharpnessSevereMin ||
+        fabricCoverage < 0.2 ||
+        skinIntrusionRatio > settings.skinMax ||
+        sourceWidth < settings.minResolutionWidth ||
+        sourceHeight < settings.minResolutionHeight);
     const qualitySeverity: QualitySeverity =
       rejectionReasons.length === 0 ? 'pass' : isSevere ? 'severe_failure' : 'minor_warning';
     const issues: QualityIssue[] =

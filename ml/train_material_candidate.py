@@ -78,6 +78,224 @@ def build_model(arch: str, num_classes: int) -> nn.Module:
     raise ValueError(f"Unsupported arch: {arch}")
 
 
+TARGET_EVAL_MATERIALS = ("Cotton", "Polyester", "Denim", "Silk", "Viscose", "Wool")
+
+
+def evaluate_logits_with_ood_gate(
+    classes: list[str],
+    logits_row: np.ndarray,
+    *,
+    confidence_threshold: float = 0.65,
+    temperature: float = 1.5,
+    min_probability_margin: float = 0.40,
+    max_normalized_entropy: float = 0.68,
+    min_logit_margin: float = 1.0,
+    max_free_energy: float | None = None,
+) -> dict:
+    safe_temp = float(temperature) if temperature > 0 else 1.0
+    scaled = logits_row / safe_temp
+    shifted = scaled - np.max(scaled)
+    exps = np.exp(shifted)
+    probs = exps / np.sum(exps)
+
+    order = np.argsort(probs)[::-1]
+    top_idx = int(order[0])
+    top_prob = float(probs[top_idx])
+    second_prob = float(probs[order[1]]) if len(order) > 1 else 0.0
+    top_category = classes[top_idx].strip()
+    norm_category = top_category.lower()
+    prob_margin = top_prob - second_prob
+
+    eps_probs = np.clip(probs, 1e-12, 1.0)
+    entropy = float(-np.sum(eps_probs * np.log(eps_probs)))
+    norm_entropy = entropy / float(np.log(len(probs))) if len(probs) > 1 else 0.0
+
+    sorted_logits = np.sort(logits_row)[::-1]
+    logit_margin = float(sorted_logits[0] - (sorted_logits[1] if len(sorted_logits) > 1 else sorted_logits[0]))
+    max_logit = float(sorted_logits[0])
+    free_energy = float(-(max_logit + np.log(np.sum(np.exp(logits_row - max_logit)))))
+
+    rejection_reason = None
+    if norm_category not in {"cotton", "polyester"}:
+        rejection_reason = "unsupported_category"
+    elif top_prob < confidence_threshold:
+        rejection_reason = "below_confidence_threshold"
+    elif prob_margin < min_probability_margin:
+        rejection_reason = "insufficient_probability_margin"
+    elif norm_entropy > max_normalized_entropy:
+        rejection_reason = "high_prediction_entropy"
+    elif logit_margin < min_logit_margin:
+        rejection_reason = "insufficient_logit_margin"
+    elif max_free_energy is not None and free_energy > max_free_energy:
+        rejection_reason = "high_ood_energy"
+
+    prediction = (
+        ("Cotton" if norm_category == "cotton" else "Polyester")
+        if rejection_reason is None
+        else "Unknown"
+    )
+    return {
+        "prediction": prediction,
+        "confidence": top_prob,
+        "topCategory": top_category,
+        "rejectionReason": rejection_reason,
+        "freeEnergy": free_energy,
+        "logitMargin": logit_margin,
+        "normalizedEntropy": norm_entropy,
+    }
+
+
+def calibrate_validation_ood_gate(
+    model: nn.Module,
+    val_loader: DataLoader,
+    classes: list[str],
+) -> dict:
+    logits_batches, targets_batches = [], []
+    model.eval()
+    with torch.no_grad():
+        for x, y in val_loader:
+            logits_batches.append(model(x).cpu().numpy())
+            targets_batches.append(y.cpu().numpy())
+
+    if not logits_batches:
+        return {
+            "temperature": 1.5,
+            "confidenceThreshold": 0.65,
+            "minProbabilityMargin": 0.40,
+            "maxNormalizedEntropy": 0.68,
+            "minLogitMargin": 1.0,
+            "maxFreeEnergy": None,
+            "oodCalibrated": False,
+        }
+
+    val_logits = np.concatenate(logits_batches, axis=0)
+    val_targets = np.concatenate(targets_batches, axis=0)
+
+    # Validation-only grid search for temperature minimizing NLL in [1.0, 3.0]
+    best_temp = 1.5
+    best_nll = float("inf")
+    logits_t = torch.from_numpy(val_logits).float()
+    targets_t = torch.from_numpy(val_targets).long()
+    ce = nn.CrossEntropyLoss()
+    for cand_temp in np.linspace(1.0, 3.0, 21):
+        loss = float(ce(logits_t / float(cand_temp), targets_t).item())
+        if loss < best_nll:
+            best_nll = loss
+            best_temp = round(float(cand_temp), 2)
+
+    supported_indices = {
+        idx for idx, name in enumerate(classes)
+        if name.strip().lower() in {"cotton", "polyester"}
+    }
+    supported_energies = []
+    for row, target_idx in zip(val_logits, val_targets):
+        if int(target_idx) in supported_indices and int(np.argmax(row)) == int(target_idx):
+            max_l = float(np.max(row))
+            energy = float(-(max_l + np.log(np.sum(np.exp(row - max_l)))))
+            supported_energies.append(energy)
+
+    max_free_energy = (
+        round(float(np.percentile(supported_energies, 95)), 4)
+        if len(supported_energies) >= 10
+        else None
+    )
+
+    return {
+        "temperature": best_temp,
+        "confidenceThreshold": 0.65,
+        "minProbabilityMargin": 0.40,
+        "maxNormalizedEntropy": 0.68,
+        "minLogitMargin": 1.0,
+        "maxFreeEnergy": max_free_energy,
+        "oodCalibrated": False,
+    }
+
+
+def evaluate_separate_materials(
+    model: nn.Module,
+    raw_manifest: dict,
+    model_classes: list[str],
+    gate_params: dict,
+    batch_size: int,
+) -> dict:
+    test_records = raw_manifest.get("splits", {}).get("test_standard", [])
+    by_class: dict[str, list[dict]] = {}
+    for item in test_records:
+        by_class.setdefault(item["class_name"], []).append(item)
+
+    eval_names = list(TARGET_EVAL_MATERIALS)
+    for cls in model_classes:
+        if cls not in eval_names:
+            eval_names.append(cls)
+
+    results = {}
+    model.eval()
+    for material_name in eval_names:
+        items = by_class.get(material_name, [])
+        is_supported = material_name in {"Cotton", "Polyester"}
+        if not items:
+            results[material_name] = {
+                "expectedBehavior": f"Accept {material_name}" if is_supported else "Reject as Unknown / Needs Review",
+                "status": "not_evaluated_missing_split_samples",
+                "imagesTested": 0,
+            }
+            continue
+
+        ds = TextureMaterialDataset(items, is_train=False)
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
+        accepted_cotton = 0
+        accepted_polyester = 0
+        rejected_unknown = 0
+        reasons: dict[str, int] = {}
+
+        with torch.no_grad():
+            for x, _ in loader:
+                logits_np = model(x).cpu().numpy()
+                for row in logits_np:
+                    res = evaluate_logits_with_ood_gate(
+                        model_classes,
+                        row,
+                        confidence_threshold=gate_params["confidenceThreshold"],
+                        temperature=gate_params["temperature"],
+                        min_probability_margin=gate_params["minProbabilityMargin"],
+                        max_normalized_entropy=gate_params["maxNormalizedEntropy"],
+                        min_logit_margin=gate_params["minLogitMargin"],
+                        max_free_energy=gate_params.get("maxFreeEnergy"),
+                    )
+                    if res["prediction"] == "Cotton":
+                        accepted_cotton += 1
+                    elif res["prediction"] == "Polyester":
+                        accepted_polyester += 1
+                    else:
+                        rejected_unknown += 1
+                        r = res["rejectionReason"] or "unknown"
+                        reasons[r] = reasons.get(r, 0) + 1
+
+        tested = len(items)
+        correct_decision = (
+            accepted_cotton if material_name == "Cotton"
+            else accepted_polyester if material_name == "Polyester"
+            else rejected_unknown
+        )
+        entry = {
+            "expectedBehavior": f"Accept {material_name}" if is_supported else "Reject as Unknown / Needs Review",
+            "status": "evaluated",
+            "imagesTested": tested,
+            "acceptedCotton": accepted_cotton,
+            "acceptedPolyester": accepted_polyester,
+            "rejectedUnknown": rejected_unknown,
+            "decisionRate": round(correct_decision / tested, 4),
+            "rejectionReasons": reasons,
+        }
+        if not is_supported:
+            entry["oodFalseAcceptanceRate"] = round(
+                (accepted_cotton + accepted_polyester) / tested, 4
+            )
+        results[material_name] = entry
+
+    return results
+
+
 def filter_manifest(manifest: dict, target_classes: list[str] | None):
     if not target_classes:
         return manifest["classes"], manifest["splits"]
@@ -169,6 +387,21 @@ def main():
     report = classification_report(tt, tp, labels=list(range(num_classes)), target_names=classes, output_dict=True, zero_division=0)
     cm = confusion_matrix(tt, tp, labels=list(range(num_classes))).tolist()
 
+    # Calibrate temperature and conservative energy threshold strictly on validation split
+    gate_params = calibrate_validation_ood_gate(model, val_loader, classes)
+    per_material_eval = evaluate_separate_materials(
+        model,
+        raw,
+        classes,
+        gate_params,
+        args.batch_size,
+    )
+    ood_evaluated = all(
+        per_material_eval.get(m, {}).get("status") == "evaluated"
+        for m in ("Denim", "Silk", "Viscose", "Wool")
+    )
+    gate_params["oodCalibrated"] = ood_evaluated
+
     # Export candidate ONNX (separate from active models/)
     onnx_path = ckpt_dir / f"material_candidate_{args.arch.lower().replace('-', '_')}_{args.subset}.onnx"
     dummy = torch.randn(1, 3, 224, 224)
@@ -189,7 +422,13 @@ def main():
         "classes": classes,
         "inputSize": [224, 224],
         "parameterCount": param_count,
-        "confidenceThreshold": 0.65,
+        "confidenceThreshold": gate_params["confidenceThreshold"],
+        "temperature": gate_params["temperature"],
+        "minProbabilityMargin": gate_params["minProbabilityMargin"],
+        "maxNormalizedEntropy": gate_params["maxNormalizedEntropy"],
+        "minLogitMargin": gate_params["minLogitMargin"],
+        "maxFreeEnergy": gate_params["maxFreeEnergy"],
+        "oodCalibrated": gate_params["oodCalibrated"],
         "normalClassNames": ["normal", "normal_fabric", "good", "clean", "defect_free"],
     }, indent=2), encoding="utf-8")
 
@@ -200,6 +439,13 @@ def main():
         "best_val_acc": round(float(best_val_acc), 4),
         "test_accuracy": round(float(test_acc), 4),
         "test_images": len(tt),
+        "ood_gate_calibration": gate_params,
+        "ood_validation_status": (
+            "evaluated_on_manifest_ood_test_folders"
+            if ood_evaluated
+            else "not_independently_validated_missing_ood_samples"
+        ),
+        "per_material_evaluation": per_material_eval,
         "classification_report": report,
         "confusion_matrix": cm,
         "candidate_onnx": str(onnx_path),
@@ -210,9 +456,11 @@ def main():
     rep_path.write_text(json.dumps(out_report, indent=2), encoding="utf-8")
     print(f"\nTEST ACCURACY: {test_acc:.4f}")
     print(classification_report(tt, tp, labels=list(range(num_classes)), target_names=classes, zero_division=0))
+    print("Per-material OOD/supported evaluation:", json.dumps(per_material_eval, indent=2))
     print("Confusion matrix:", cm)
     print("Saved report:", rep_path)
 
 
 if __name__ == "__main__":
     main()
+

@@ -404,6 +404,25 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _read_latest_history(path, key_name):
+    latest = {}
+    with path.open("r", encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid provenance event at {path}:{line_number}: {error}") from error
+            if not isinstance(event, dict):
+                raise ValueError(f"Invalid provenance event at {path}:{line_number}: expected object")
+            key = event.get(key_name)
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"Provenance event in {path} is missing {key_name}.")
+            latest[key] = event
+    return latest
+
+
 def validate_reviewed_export(data_yaml):
     dataset_root = data_yaml.resolve().parent
     required_files = {
@@ -426,35 +445,137 @@ def validate_reviewed_export(data_yaml):
         required_files["review_manifest"].read_text(encoding="utf-8")
     )
 
-    if not isinstance(report, dict) or report.get("schema_version") != 1:
+    if not isinstance(report, dict) or report.get("schema_version") not in (1, 2):
         raise ValueError("Reviewed dataset report is missing or has an unsupported schema.")
     if not isinstance(split_manifest, dict) or not split_manifest:
         raise ValueError("Reviewed dataset split manifest is empty or invalid.")
     if not isinstance(review_manifest, dict):
         raise ValueError("Copied review manifest is invalid.")
 
-    reviewed_counts = report.get("reviewed_annotation_counts", {})
-    expected_reviewed_counts = {"broken_end": 665, "hole": 689}
-    if reviewed_counts != expected_reviewed_counts:
+    review_scope = review_manifest.get("review_scope")
+    supported_scopes = (["broken_end", "hole"], EXPECTED_CLASSES)
+    if review_scope not in supported_scopes:
         raise ValueError(
-            "The reviewed export must account for all current Broken End and Hole "
-            f"annotations ({expected_reviewed_counts}); found {reviewed_counts}."
+            f"Unsupported review_scope in review manifest: {review_scope}; expected one of {supported_scopes}."
         )
-    if report.get("annotation_reviewed") != sum(expected_reviewed_counts.values()):
-        raise ValueError("Reviewed annotation total does not match the known dataset scope.")
-    if report.get("duplicate_pairs_reviewed") != 3:
-        raise ValueError("All three known cross-split duplicate pairs must be reviewed.")
     if report.get("class_names") != EXPECTED_CLASSES:
         raise ValueError("Reviewed dataset class names or ordering do not match LoomSight.")
     if (
         review_manifest.get("review_version") != report.get("review_version")
         or review_manifest.get("class_names") != EXPECTED_CLASSES
-        or review_manifest.get("review_scope") != ["broken_end", "hole"]
         or not review_manifest.get("dataset_fingerprint")
     ):
         raise ValueError("Review manifest does not prove complete review of this source dataset.")
+    if report.get("uncertain_annotations_remaining", 0) != 0:
+        raise ValueError("Reviewed export still has uncertain annotations remaining.")
+    if report.get("uncertain_added_annotations_remaining", 0) != 0:
+        raise ValueError("Reviewed export still has uncertain added annotations remaining.")
+
+    reviewed_counts = report.get("reviewed_annotation_counts", {})
+    if not isinstance(reviewed_counts, dict) or set(reviewed_counts) != set(review_scope):
+        raise ValueError(
+            f"Reviewed annotation counts must cover review_scope {review_scope}; found {reviewed_counts}."
+        )
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        for value in reviewed_counts.values()
+    ):
+        raise ValueError(
+            f"Reviewed annotation counts must be positive integers for {review_scope}; found {reviewed_counts}."
+        )
+    if report.get("annotation_reviewed") != sum(reviewed_counts.values()):
+        raise ValueError("Reviewed annotation total does not match reviewed_annotation_counts.")
+
+    if review_scope == ["broken_end", "hole"] and report.get("review_version") == "v001":
+        if reviewed_counts != {"broken_end": 665, "hole": 689}:
+            raise ValueError(
+                "Legacy v001 export must account for all Broken End and Hole annotations "
+                f"({{'broken_end': 665, 'hole': 689}}); found {reviewed_counts}."
+            )
+        if report.get("duplicate_pairs_reviewed") != 3:
+            raise ValueError("All three known cross-split duplicate pairs must be reviewed in v001.")
+
+    annotation_history_path = dataset_root / "annotation_decision_history.jsonl"
+    if annotation_history_path.is_file():
+        annotation_history = _read_latest_history(annotation_history_path, "annotation_id")
+        if len(annotation_history) != report.get("annotation_reviewed"):
+            raise ValueError(
+                "Annotation decision history count does not match annotation_reviewed."
+            )
+        for aid, event in annotation_history.items():
+            if not isinstance(event.get("reviewer"), str) or not event["reviewer"].strip():
+                raise ValueError(f"Annotation history event lacks reviewer: {aid}")
+            if event.get("decision") == "uncertain":
+                raise ValueError(f"Annotation history contains uncertain decision: {aid}")
+            cid = event.get("corrected_class_id")
+            cname = event.get("corrected_class_name")
+            if cid is not None or cname is not None:
+                if (
+                    isinstance(cid, bool)
+                    or not isinstance(cid, int)
+                    or not 0 <= cid < len(EXPECTED_CLASSES)
+                    or EXPECTED_CLASSES[cid] != cname
+                ):
+                    raise ValueError(f"Annotation history has invalid class reassignment: {aid}")
+
+    added_history_path = dataset_root / "added_annotation_history.jsonl"
+    expected_added = report.get("added_annotations", 0)
+    if expected_added:
+        if not added_history_path.is_file():
+            raise FileNotFoundError(
+                f"Reviewed report lists {expected_added} added annotations, but missing {added_history_path}."
+            )
+    if added_history_path.is_file():
+        added_history = _read_latest_history(added_history_path, "added_annotation_id")
+        active_added = 0
+        for added_id, event in added_history.items():
+            if not isinstance(event.get("reviewer"), str) or not event["reviewer"].strip():
+                raise ValueError(f"Added annotation history lacks reviewer: {added_id}")
+            decision = event.get("decision")
+            if decision == "uncertain":
+                raise ValueError(f"Added annotation history contains uncertain decision: {added_id}")
+            if decision == "add":
+                cid = event.get("class_id")
+                cname = event.get("class_name")
+                coords = event.get("coordinates") or {}
+                if (
+                    isinstance(cid, bool)
+                    or not isinstance(cid, int)
+                    or not 0 <= cid < len(EXPECTED_CLASSES)
+                    or EXPECTED_CLASSES[cid] != cname
+                    or cname not in review_scope
+                ):
+                    raise ValueError(f"Added annotation history has invalid class: {added_id}")
+                if not all(
+                    isinstance(coords.get(k), (int, float))
+                    and not isinstance(coords.get(k), bool)
+                    for k in ("cx", "cy", "width", "height")
+                ):
+                    raise ValueError(f"Added annotation history has invalid coordinates: {added_id}")
+                active_added += 1
+        if active_added != expected_added:
+            raise ValueError(
+                f"Active added annotations ({active_added}) do not match dataset_report.json ({expected_added})."
+            )
+
+    duplicate_history_path = dataset_root / "duplicate_decision_history.jsonl"
+    if duplicate_history_path.is_file():
+        duplicate_history = _read_latest_history(duplicate_history_path, "pair_id")
+        if len(duplicate_history) != report.get("duplicate_pairs_reviewed"):
+            raise ValueError(
+                "Duplicate decision history count does not match duplicate_pairs_reviewed."
+            )
+        for pair_id, event in duplicate_history.items():
+            if not isinstance(event.get("reviewer"), str) or not event["reviewer"].strip():
+                raise ValueError(f"Duplicate history event lacks reviewer: {pair_id}")
+            if event.get("decision") == "uncertain":
+                raise ValueError(f"Duplicate history contains uncertain decision: {pair_id}")
+            if event.get("decision") == "different_scenes" and event.get("exact_sha256"):
+                raise ValueError(f"Exact SHA-256 duplicate pair marked different_scenes: {pair_id}")
 
     source_group_splits = {}
+    image_sha_splits = {}
+    source_sha_splits = {}
     for image_id, item in split_manifest.items():
         if not isinstance(item, dict):
             raise ValueError(f"Invalid split-manifest entry: {image_id}")
@@ -463,6 +584,10 @@ def validate_reviewed_export(data_yaml):
         if not source_group or split not in {"train", "val", "test"}:
             raise ValueError(f"Missing source identity or invalid split for {image_id}.")
         source_group_splits.setdefault(source_group, set()).add(split)
+        if item.get("image_sha256"):
+            image_sha_splits.setdefault(item["image_sha256"], set()).add(split)
+        if item.get("source_sha256"):
+            source_sha_splits.setdefault(item["source_sha256"], set()).add(split)
 
     crossing_groups = {
         group: sorted(splits)
@@ -473,6 +598,26 @@ def validate_reviewed_export(data_yaml):
         raise ValueError(
             "Reviewed dataset contains source groups crossing splits: "
             + json.dumps(crossing_groups, ensure_ascii=False)
+        )
+    crossing_image_sha = {
+        sha: sorted(splits)
+        for sha, splits in image_sha_splits.items()
+        if len(splits) != 1
+    }
+    if crossing_image_sha:
+        raise ValueError(
+            "Reviewed dataset contains identical image SHA-256 crossing splits: "
+            + json.dumps(crossing_image_sha, ensure_ascii=False)
+        )
+    crossing_source_sha = {
+        sha: sorted(splits)
+        for sha, splits in source_sha_splits.items()
+        if len(splits) != 1
+    }
+    if crossing_source_sha:
+        raise ValueError(
+            "Reviewed dataset contains identical source SHA-256 crossing splits: "
+            + json.dumps(crossing_source_sha, ensure_ascii=False)
         )
     if len(split_manifest) != report.get("image_count"):
         raise ValueError("Image count in split manifest does not match the dataset report.")
@@ -499,6 +644,16 @@ def fingerprint_dataset(data_yaml, provenance_files):
     return digest.hexdigest()
 
 
+def validate_augmentation_params(mosaic, scale, close_mosaic=0):
+    if isinstance(mosaic, bool) or not isinstance(mosaic, (int, float)) or not 0.0 <= float(mosaic) <= 1.0:
+        raise ValueError(f"--mosaic must be between 0 and 1; received {mosaic!r}")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0.0 <= float(scale) <= 1.0:
+        raise ValueError(f"--scale must be between 0 and 1; received {scale!r}")
+    if isinstance(close_mosaic, bool) or not isinstance(close_mosaic, int) or close_mosaic < 0:
+        raise ValueError(f"--close-mosaic must be a non-negative integer; received {close_mosaic!r}")
+    return float(mosaic), float(scale), int(close_mosaic)
+
+
 def train_localizer(
     data_yaml,
     epochs,
@@ -507,7 +662,14 @@ def train_localizer(
     workers,
     seed,
     approve_reviewed_dataset,
+    mosaic=0.0,
+    scale=0.2,
+    close_mosaic=0,
 ):
+    mosaic, scale, close_mosaic = validate_augmentation_params(
+        mosaic, scale, close_mosaic
+    )
+
     from ultralytics import YOLO
 
     data_yaml = data_yaml.resolve()
@@ -534,6 +696,9 @@ def train_localizer(
     print("Batch:", batch)
     print("Workers:", workers)
     print("Seed:", seed)
+    print("Mosaic:", mosaic)
+    print("Scale:", scale)
+    print("Close mosaic:", close_mosaic)
 
     # Do not use the old BDFD9 nine-class checkpoint.
     # It has incompatible class meanings and ordering.
@@ -565,6 +730,9 @@ def train_localizer(
         patience=10,
         cache=False,
         amp=False,
+        mosaic=mosaic,
+        scale=scale,
+        close_mosaic=close_mosaic,
         project=str(checkpoint_root),
         name=run_name,
         exist_ok=False,
@@ -631,6 +799,10 @@ def train_localizer(
         "classes": EXPECTED_CLASSES,
         "inputSize": [img_size, img_size],
         "training": {
+            "imgsz": img_size,
+            "mosaic": mosaic,
+            "scale": scale,
+            "close_mosaic": close_mosaic,
             "epochs": epochs,
             "batch": batch,
             "workers": workers,
@@ -684,7 +856,7 @@ def train_localizer(
     )
 
 
-if __name__ == "__main__":
+def build_arg_parser():
     parser = argparse.ArgumentParser(
         description=(
             "Train LoomSight's three-class fabric "
@@ -714,7 +886,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--imgsz",
         type=int,
-        default=320,
+        default=640,
+        help="Training/validation input resolution (default: 640 to preserve thin broken_end features above stride-8).",
     )
 
     parser.add_argument(
@@ -735,6 +908,32 @@ if __name__ == "__main__":
         default=42,
     )
 
+    parser.add_argument(
+        "--mosaic",
+        type=float,
+        default=0.0,
+        help="Mosaic augmentation probability in [0, 1] (default: 0.0 to avoid shrinking thin defects).",
+    )
+
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=0.2,
+        help="Scale augmentation gain in [0, 1] (default: 0.2 to limit aggressive downscaling of thin threads).",
+    )
+
+    parser.add_argument(
+        "--close-mosaic",
+        type=int,
+        default=0,
+        help="Epochs before end to disable mosaic (default: 0).",
+    )
+
+    return parser
+
+
+if __name__ == "__main__":
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     if args.epochs <= 0:
@@ -749,6 +948,11 @@ if __name__ == "__main__":
     if args.workers < 0:
         parser.error("--workers cannot be negative")
 
+    try:
+        validate_augmentation_params(args.mosaic, args.scale, args.close_mosaic)
+    except ValueError as error:
+        parser.error(str(error))
+
     train_localizer(
         args.data,
         args.epochs,
@@ -757,4 +961,7 @@ if __name__ == "__main__":
         args.workers,
         args.seed,
         args.approve_reviewed_dataset,
+        mosaic=args.mosaic,
+        scale=args.scale,
+        close_mosaic=args.close_mosaic,
     )

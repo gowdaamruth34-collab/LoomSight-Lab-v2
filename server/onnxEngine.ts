@@ -89,6 +89,12 @@ interface ModelSidecarMeta {
   classConfidenceThresholds?: Record<string, number>;
   normalClassNames?: string[];
   parameterCount?: number;
+  temperature?: number;
+  minProbabilityMargin?: number;
+  maxNormalizedEntropy?: number;
+  minLogitMargin?: number;
+  maxFreeEnergy?: number;
+  oodCalibrated?: boolean;
 }
 
 export interface ExperimentalMaterialPrediction {
@@ -98,11 +104,98 @@ export interface ExperimentalMaterialPrediction {
   topCategory: string;
 }
 
-export function predictExperimentalMaterial(
+export type MaterialRejectionReason =
+  | 'below_confidence_threshold'
+  | 'insufficient_probability_margin'
+  | 'high_prediction_entropy'
+  | 'insufficient_logit_margin'
+  | 'high_ood_energy'
+  | 'unsupported_category';
+
+export interface ExperimentalMaterialDiagnostics extends ExperimentalMaterialPrediction {
+  probabilities: number[];
+  probabilityMargin: number;
+  normalizedEntropy: number;
+  logitMargin: number | null;
+  freeEnergy: number | null;
+  temperatureApplied: number;
+  rejectionReason: MaterialRejectionReason | null;
+}
+
+export interface MaterialOodGateOptions {
+  rawLogits?: Float32Array | number[];
+  temperature?: number;
+  minProbabilityMargin?: number;
+  maxNormalizedEntropy?: number;
+  minLogitMargin?: number;
+  maxFreeEnergy?: number;
+}
+
+export const DEFAULT_MATERIAL_TEMPERATURE = 1.5;
+export const DEFAULT_MIN_PROBABILITY_MARGIN = 0.4;
+export const DEFAULT_MAX_NORMALIZED_ENTROPY = 0.68;
+export const DEFAULT_MIN_LOGIT_MARGIN = 1.0;
+
+export function looksLikeProbabilityDistribution(
+  values: Float32Array | number[]
+): boolean {
+  const arr = Array.from(values);
+  if (arr.length === 0) return false;
+  const sumRaw = arr.reduce((a, b) => a + b, 0);
+  const allProb = arr.every((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+  return allProb && Math.abs(sumRaw - 1) < 0.02;
+}
+
+export function softmaxWithTemperature(
+  logits: Float32Array | number[],
+  temperature = 1.0
+): number[] {
+  const arr = Array.from(logits);
+  if (arr.length === 0) return [];
+  if (looksLikeProbabilityDistribution(arr)) return arr;
+
+  const safeTemp = Number.isFinite(temperature) && temperature > 0 ? temperature : 1.0;
+  const scaled = arr.map((v) => v / safeTemp);
+  const maxVal = Math.max(...scaled);
+  const exps = scaled.map((v) => Math.exp(v - maxVal));
+  const sumExp = exps.reduce((a, b) => a + b, 0) || 1;
+  return exps.map((e) => e / sumExp);
+}
+
+export function computeNormalizedEntropy(probabilities: readonly number[]): number {
+  if (probabilities.length <= 1) return 0;
+  let entropy = 0;
+  for (const p of probabilities) {
+    if (p > 1e-12) {
+      entropy -= p * Math.log(p);
+    }
+  }
+  const maxEntropy = Math.log(probabilities.length);
+  return maxEntropy > 0 ? Math.min(1, Math.max(0, entropy / maxEntropy)) : 0;
+}
+
+export function evaluateExperimentalMaterial(
   classes: string[],
-  probabilities: number[],
-  confidenceThreshold: number
-): ExperimentalMaterialPrediction {
+  scoresOrProbabilities: Float32Array | number[],
+  confidenceThreshold: number,
+  options: MaterialOodGateOptions = {}
+): ExperimentalMaterialDiagnostics {
+  const rawInput = options.rawLogits
+    ? Array.from(options.rawLogits)
+    : Array.from(scoresOrProbabilities);
+
+  const inputAreProbabilities = looksLikeProbabilityDistribution(rawInput);
+  const temperature =
+    options.temperature !== undefined
+      ? options.temperature
+      : inputAreProbabilities
+        ? 1.0
+        : DEFAULT_MATERIAL_TEMPERATURE;
+
+  const probabilities = inputAreProbabilities
+    ? rawInput
+    : softmaxWithTemperature(rawInput, temperature);
+
   if (
     classes.length === 0 ||
     classes.length !== probabilities.length ||
@@ -117,30 +210,77 @@ export function predictExperimentalMaterial(
     throw new Error('Material classifier returned invalid classes or probabilities.');
   }
 
-  const topIndex = probabilities.reduce(
-    (best, probability, index) =>
-      probability > probabilities[best] ? index : best,
-    0
-  );
+  const sortedProbIndices = probabilities
+    .map((p, index) => ({ p, index }))
+    .sort((a, b) => b.p - a.p);
+
+  const topIndex = sortedProbIndices[0].index;
+  const secondProb = sortedProbIndices[1]?.p ?? 0;
   const topCategory = classes[topIndex].trim();
   const normalizedCategory = topCategory.toLowerCase();
   const confidence = probabilities[topIndex];
+  const probabilityMargin = Number((confidence - secondProb).toFixed(6));
+  const normalizedEntropy = Number(
+    computeNormalizedEntropy(probabilities).toFixed(6)
+  );
 
-  if (confidence < confidenceThreshold) {
-    return {
-      prediction: 'Unknown',
-      confidence,
-      status: 'Unknown / Needs Review',
-      topCategory,
-    };
+  let logitMargin: number | null = null;
+  let freeEnergy: number | null = null;
+  if (!inputAreProbabilities && rawInput.length > 0) {
+    const sortedLogits = [...rawInput].sort((a, b) => b - a);
+    logitMargin = Number(
+      ((sortedLogits[0] ?? 0) - (sortedLogits[1] ?? sortedLogits[0] ?? 0)).toFixed(6)
+    );
+    const maxLogit = sortedLogits[0];
+    const logSumExp =
+      maxLogit +
+      Math.log(
+        rawInput.reduce((sum, v) => sum + Math.exp(v - maxLogit), 0)
+      );
+    freeEnergy = Number((-logSumExp).toFixed(6));
   }
 
-  if (normalizedCategory === 'cotton' || normalizedCategory === 'polyester') {
+  const minProbabilityMargin =
+    options.minProbabilityMargin ?? DEFAULT_MIN_PROBABILITY_MARGIN;
+  const maxNormalizedEntropy =
+    options.maxNormalizedEntropy ?? DEFAULT_MAX_NORMALIZED_ENTROPY;
+  const minLogitMargin =
+    options.minLogitMargin ?? DEFAULT_MIN_LOGIT_MARGIN;
+  const maxFreeEnergy = options.maxFreeEnergy;
+
+  let rejectionReason: MaterialRejectionReason | null = null;
+  if (normalizedCategory !== 'cotton' && normalizedCategory !== 'polyester') {
+    rejectionReason = 'unsupported_category';
+  } else if (confidence < confidenceThreshold) {
+    rejectionReason = 'below_confidence_threshold';
+  } else if (probabilityMargin < minProbabilityMargin) {
+    rejectionReason = 'insufficient_probability_margin';
+  } else if (normalizedEntropy > maxNormalizedEntropy) {
+    rejectionReason = 'high_prediction_entropy';
+  } else if (logitMargin !== null && logitMargin < minLogitMargin) {
+    rejectionReason = 'insufficient_logit_margin';
+  } else if (
+    freeEnergy !== null &&
+    maxFreeEnergy !== undefined &&
+    Number.isFinite(maxFreeEnergy) &&
+    freeEnergy > maxFreeEnergy
+  ) {
+    rejectionReason = 'high_ood_energy';
+  }
+
+  if (rejectionReason === null) {
     return {
       prediction: normalizedCategory === 'cotton' ? 'Cotton' : 'Polyester',
       confidence,
       status: 'Experimental Prediction',
       topCategory,
+      probabilities,
+      probabilityMargin,
+      normalizedEntropy,
+      logitMargin,
+      freeEnergy,
+      temperatureApplied: temperature,
+      rejectionReason: null,
     };
   }
 
@@ -149,6 +289,33 @@ export function predictExperimentalMaterial(
     confidence,
     status: 'Unknown / Needs Review',
     topCategory,
+    probabilities,
+    probabilityMargin,
+    normalizedEntropy,
+    logitMargin,
+    freeEnergy,
+    temperatureApplied: temperature,
+    rejectionReason,
+  };
+}
+
+export function predictExperimentalMaterial(
+  classes: string[],
+  probabilities: number[],
+  confidenceThreshold: number,
+  options: MaterialOodGateOptions = {}
+): ExperimentalMaterialPrediction {
+  const result = evaluateExperimentalMaterial(
+    classes,
+    probabilities,
+    confidenceThreshold,
+    options
+  );
+  return {
+    prediction: result.prediction,
+    confidence: result.confidence,
+    status: result.status,
+    topCategory: result.topCategory,
   };
 }
 
@@ -475,23 +642,40 @@ async function runSampleInference(
     predictionSummary = `Sample image produced ${boxCount} localized model detection(s). This is not an accuracy evaluation.`;
   } else {
     const classes = entry.sidecar.classes || [];
-    const probabilities = softmax(output.data as Float32Array);
-    if (probabilities.length !== classes.length) {
+    const rawOutput = output.data as Float32Array;
+    if (rawOutput.length !== classes.length) {
       throw new Error(
-        `Output class count ${probabilities.length} does not match metadata class count ${classes.length}.`
+        `Output class count ${rawOutput.length} does not match metadata class count ${classes.length}.`
       );
     }
-    const topIndex = probabilities.reduce(
-      (best, probability, index) =>
-        probability > probabilities[best] ? index : best,
-      0
-    );
-    const materialDisclosure =
-      modelId === 'material_classifier'
-        ? ' Experimental visual category only; not verified fiber composition.'
-        : '';
-    predictionSummary =
-      `Sample output: ${classes[topIndex]} (${(probabilities[topIndex] * 100).toFixed(1)}%).${materialDisclosure} This is not an accuracy evaluation.`;
+    if (modelId === 'material_classifier') {
+      const matResult = evaluateExperimentalMaterial(
+        classes,
+        rawOutput,
+        entry.sidecar.confidenceThreshold ?? 0.65,
+        {
+          rawLogits: rawOutput,
+          temperature: entry.sidecar.temperature,
+          minProbabilityMargin: entry.sidecar.minProbabilityMargin,
+          maxNormalizedEntropy: entry.sidecar.maxNormalizedEntropy,
+          minLogitMargin: entry.sidecar.minLogitMargin,
+          maxFreeEnergy: entry.sidecar.maxFreeEnergy,
+        }
+      );
+      predictionSummary =
+        matResult.prediction === 'Unknown'
+          ? `Sample output: Unknown / Needs Review (top category: ${matResult.topCategory} ${(matResult.confidence * 100).toFixed(1)}%, reason: ${matResult.rejectionReason}). OOD accuracy not independently validated.`
+          : `Sample output: ${matResult.prediction} (${(matResult.confidence * 100).toFixed(1)}%). Experimental visual category only; OOD accuracy not independently validated.`;
+    } else {
+      const probabilities = softmax(rawOutput);
+      const topIndex = probabilities.reduce(
+        (best, probability, index) =>
+          probability > probabilities[best] ? index : best,
+        0
+      );
+      predictionSummary =
+        `Sample output: ${classes[topIndex]} (${(probabilities[topIndex] * 100).toFixed(1)}%). This is not an accuracy evaluation.`;
+    }
   }
 
   return {
@@ -1022,6 +1206,111 @@ export async function validateModelCandidateFiles(
   }
 }
 
+// TEMPORARY DIRECT LOCALIZER UPLOADER — safe to remove after Phase 2 verification
+export async function validateDirectLocalizerFiles(
+  modelPath: string,
+  metadataPath: string
+): Promise<{
+  architecture: string;
+  parameterCount: number | null;
+  inputName: string | null;
+  inputDimensions: (number | string)[];
+  inputLayout: string;
+  outputNames: string[];
+  outputDimensions: Record<string, (number | string)[]>;
+  classMapping: Array<{ id: number; name: string }>;
+  preprocessingRequirements: string;
+}> {
+  const spec = MODEL_SPECS.find((item) => item.id === 'defect_localizer');
+  if (!spec) {
+    throw new Error('Localizer model slot specification not found.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(metadataPath, 'utf-8'));
+  } catch {
+    throw new Error('Metadata file is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Metadata file must contain a JSON object.');
+  }
+  const sidecar = parsed as ModelSidecarMeta;
+
+  const expectedClasses = ['broken_end', 'hole', 'oil_spot'];
+  if (
+    !Array.isArray(sidecar.classes) ||
+    sidecar.classes.length !== expectedClasses.length ||
+    sidecar.classes.some((name, idx) => name !== expectedClasses[idx])
+  ) {
+    throw new Error(
+      `Invalid class order in metadata. Expected [${expectedClasses.join(', ')}], got [${Array.isArray(sidecar.classes) ? sidecar.classes.join(', ') : 'none'}].`
+    );
+  }
+
+  if (
+    !Array.isArray(sidecar.inputSize) ||
+    sidecar.inputSize[0] !== 320 ||
+    sidecar.inputSize[1] !== 320
+  ) {
+    throw new Error(
+      `Localizer metadata inputSize must be [320, 320]; received [${Array.isArray(sidecar.inputSize) ? sidecar.inputSize.join(', ') : 'missing'}].`
+    );
+  }
+
+  const session = await ort.InferenceSession.create(modelPath, {
+    executionProviders: ['cpu'],
+    graphOptimizationLevel: 'all',
+  });
+
+  try {
+    const {
+      dims,
+      inputName,
+      inputLayout,
+      outputDimensions,
+      h,
+      w,
+    } = extractDimensions(session, spec, sidecar);
+
+    if (inputLayout !== 'NCHW' || h !== 320 || w !== 320) {
+      throw new Error(
+        `Localizer ONNX input must be [batch, 3, 320, 320] NCHW; got [${dims.join(', ')}] (${inputLayout}).`
+      );
+    }
+
+    const outName = session.outputNames[0];
+    const outDims = outputDimensions[outName];
+    if (
+      !Array.isArray(outDims) ||
+      outDims.length !== 3 ||
+      outDims[1] !== 7 ||
+      outDims[2] !== 2100
+    ) {
+      throw new Error(
+        `Localizer ONNX output shape must be [batch, 7, 2100]; got ${outName}: [${(outDims || []).join(', ')}].`
+      );
+    }
+
+    return {
+      architecture: sidecar.architecture || spec.defaultArchitecture,
+      parameterCount:
+        typeof sidecar.parameterCount === 'number'
+          ? sidecar.parameterCount
+          : null,
+      inputName,
+      inputDimensions: dims,
+      inputLayout,
+      outputNames: [...session.outputNames],
+      outputDimensions,
+      classMapping: expectedClasses.map((name, id) => ({ id, name })),
+      preprocessingRequirements: spec.defaultPreprocessing,
+    };
+  } finally {
+    await session.release();
+  }
+}
+
 export async function verifyModelCandidateInference(
   modelId: ModelSlotId,
   modelPath: string,
@@ -1264,9 +1553,51 @@ export function parseLocalizationBoxes(
   const numClasses = channelsFirst ? dims[1] - 4 : dims[2] - 4;
   const numAnchors = channelsFirst ? dims[2] : dims[1];
 
+  const thresholdsByClass: number[] = [];
+  for (let c = 0; c < numClasses; c++) {
+    const clsName = classes[c];
+    if (!clsName) {
+      throw new Error(`Localizer returned an out-of-range class ID: ${c}.`);
+    }
+    const classThreshold = classConfidenceThresholds[clsName] ?? confThreshold;
+    if (
+      !Number.isFinite(classThreshold) ||
+      classThreshold < 0 ||
+      classThreshold > 1
+    ) {
+      throw new Error(
+        `Invalid confidence threshold for class "${clsName}".`
+      );
+    }
+    thresholdsByClass.push(classThreshold);
+  }
+
+  let maxCoordAbs = 0;
   for (let i = 0; i < numAnchors; i++) {
-    let bestCls = 0;
-    let bestScore = 0;
+    const coords = channelsFirst
+      ? [
+          outputData[i],
+          outputData[numAnchors + i],
+          outputData[2 * numAnchors + i],
+          outputData[3 * numAnchors + i],
+        ]
+      : [
+          outputData[i * dims[2]],
+          outputData[i * dims[2] + 1],
+          outputData[i * dims[2] + 2],
+          outputData[i * dims[2] + 3],
+        ];
+    for (const v of coords) {
+      if (Number.isFinite(v)) {
+        maxCoordAbs = Math.max(maxCoordAbs, Math.abs(v));
+      }
+    }
+  }
+  const normalizedCoords = maxCoordAbs > 0 && maxCoordAbs <= 1.05;
+
+  for (let i = 0; i < numAnchors; i++) {
+    let bestCls = -1;
+    let bestScore = -1;
 
     for (let c = 0; c < numClasses; c++) {
       const index = channelsFirst
@@ -1274,31 +1605,20 @@ export function parseLocalizationBoxes(
         : i * dims[2] + 4 + c;
 
       const score = outputData[index];
+      if (!Number.isFinite(score)) {
+        continue;
+      }
 
-      if (score > bestScore) {
+      // Only compete among classes that satisfy their own confidence threshold so
+      // a sub-threshold score on another class (e.g. oil_spot 0.33 < 0.35) cannot
+      // mask a qualifying lower-threshold detection (e.g. hole 0.31 >= 0.20).
+      if (score >= thresholdsByClass[c] && score > bestScore) {
         bestScore = score;
         bestCls = c;
       }
     }
 
-    if (!Number.isFinite(bestScore)) {
-      continue;
-    }
-    if (!classes[bestCls]) {
-      throw new Error(`Localizer returned an out-of-range class ID: ${bestCls}.`);
-    }
-    const classThreshold =
-      classConfidenceThresholds[classes[bestCls]] ?? confThreshold;
-    if (
-      !Number.isFinite(classThreshold) ||
-      classThreshold < 0 ||
-      classThreshold > 1
-    ) {
-      throw new Error(
-        `Invalid confidence threshold for class "${classes[bestCls]}".`
-      );
-    }
-    if (bestScore < classThreshold) continue;
+    if (bestCls < 0) continue;
 
     const cx = channelsFirst
       ? outputData[i]
@@ -1316,10 +1636,17 @@ export function parseLocalizationBoxes(
       ? outputData[3 * numAnchors + i]
       : outputData[i * dims[2] + 3];
 
-    const x1 = Math.max(0, Math.min(1, (cx - bw / 2) / inputWidth));
-    const y1 = Math.max(0, Math.min(1, (cy - bh / 2) / inputHeight));
-    const x2 = Math.max(0, Math.min(1, (cx + bw / 2) / inputWidth));
-    const y2 = Math.max(0, Math.min(1, (cy + bh / 2) / inputHeight));
+    if (![cx, cy, bw, bh].every((v) => Number.isFinite(v))) continue;
+
+    const x1Raw = cx - bw / 2;
+    const y1Raw = cy - bh / 2;
+    const x2Raw = cx + bw / 2;
+    const y2Raw = cy + bh / 2;
+
+    const x1 = Math.max(0, Math.min(1, normalizedCoords ? x1Raw : x1Raw / inputWidth));
+    const y1 = Math.max(0, Math.min(1, normalizedCoords ? y1Raw : y1Raw / inputHeight));
+    const x2 = Math.max(0, Math.min(1, normalizedCoords ? x2Raw : x2Raw / inputWidth));
+    const y2 = Math.max(0, Math.min(1, normalizedCoords ? y2Raw : y2Raw / inputHeight));
 
     if (x2 <= x1 || y2 <= y1) continue;
 
@@ -1570,10 +1897,10 @@ async function renderAnnotatedImage(
   const h = meta.height || 480;
 
   const rectsSvg = boxes.map((box) => {
-    const bx = Math.max(0, Math.round(box.x * w));
-    const by = Math.max(0, Math.round(box.y * h));
-    const bw = Math.max(1, Math.min(w - bx, Math.round(box.width * w)));
-    const bh = Math.max(1, Math.min(h - by, Math.round(box.height * h)));
+    const bx = Math.max(0, Math.min(Math.max(0, w - 2), Math.round(box.x * w)));
+    const by = Math.max(0, Math.min(Math.max(0, h - 2), Math.round(box.y * h)));
+    const bw = Math.max(2, Math.min(w - bx, Math.round(box.width * w)));
+    const bh = Math.max(2, Math.min(h - by, Math.round(box.height * h)));
 
     const displayName = formatAnnotatedBoxLabel(box.label);
     const labelText =
@@ -1619,7 +1946,18 @@ async function renderAnnotatedImage(
     .png()
     .toFile(outPath);
 
-  return `/api/uploads/${outputFilename}`;
+  return `/api/uploads/${outputFilename}?v=${Date.now()}`;
+}
+
+function removeUploadArtifactIfPresent(filename: string): void {
+  try {
+    const filePath = resolveSafePath(UPLOADS_DIR, filename);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
 }
 
 export interface FullInferenceResult {
@@ -1789,16 +2127,16 @@ export async function runSectionInference(
   let enhancementMethod: string | null = null;
   let enhancementNote: string | null = null;
 
+  const enhFilename = `${sectionId}_enhanced.png`;
   if (options.applyEnhancement) {
     if (
       originalAnalysis.qualityMetrics.enhancementRecommendation.appropriate
     ) {
       const enhancedBuf = await applySafeIlluminationCorrection(imageBuffer);
-      const enhFilename = `${sectionId}_enhanced.png`;
       const enhPath = resolveSafePath(UPLOADS_DIR, enhFilename);
 
       fs.writeFileSync(enhPath, enhancedBuf);
-      enhancedImageUrl = `/api/uploads/${enhFilename}`;
+      enhancedImageUrl = `/api/uploads/${enhFilename}?v=${Date.now()}`;
       enhancementApplied = true;
 
       enhancementMethod =
@@ -1807,9 +2145,12 @@ export async function runSectionInference(
       enhancementNote =
         'Illumination-corrected comparison saved separately; all model inference used the original upload.';
     } else {
+      removeUploadArtifactIfPresent(enhFilename);
       enhancementNote =
         originalAnalysis.qualityMetrics.enhancementRecommendation.reason;
     }
+  } else {
+    removeUploadArtifactIfPresent(enhFilename);
   }
 
   emitStage(
@@ -1923,50 +2264,66 @@ export async function runSectionInference(
         throw new Error('Material model returned no output tensor.');
       }
 
-      const probs = softmax(
-        outputMap[outputName].data as Float32Array
-      );
+      const rawOutput = outputMap[outputName].data as Float32Array;
       const classes = materialEntry.sidecar.classes || [];
 
-      if (probs.length === 0) {
+      if (rawOutput.length === 0) {
         throw new Error('Material model returned an empty output tensor.');
       }
 
-      if (classes.length > 0 && classes.length !== probs.length) {
+      if (classes.length > 0 && classes.length !== rawOutput.length) {
         throw new Error(
-          `Material class mismatch: model returned ${probs.length} outputs, but metadata contains ${classes.length} classes.`
+          `Material class mismatch: model returned ${rawOutput.length} outputs, but metadata contains ${classes.length} classes.`
         );
       }
 
-      materialProbabilities = probs
+      const matThreshold =
+        materialEntry.sidecar.confidenceThreshold ??
+        settings.confidenceThreshold;
+
+      const materialResult = evaluateExperimentalMaterial(
+        classes,
+        rawOutput,
+        matThreshold,
+        {
+          rawLogits: rawOutput,
+          temperature: materialEntry.sidecar.temperature,
+          minProbabilityMargin: materialEntry.sidecar.minProbabilityMargin,
+          maxNormalizedEntropy: materialEntry.sidecar.maxNormalizedEntropy,
+          minLogitMargin: materialEntry.sidecar.minLogitMargin,
+          maxFreeEnergy: materialEntry.sidecar.maxFreeEnergy,
+        }
+      );
+
+      materialProbabilities = materialResult.probabilities
         .map((p, idx) => ({
           label: classes[idx] || `Material #${idx}`,
           probability: Number(p.toFixed(4)),
         }))
         .sort((a, b) => b.probability - a.probability);
 
-      const matThreshold =
-        materialEntry.sidecar.confidenceThreshold ??
-        settings.confidenceThreshold;
-
-      const materialResult = predictExperimentalMaterial(
-        classes,
-        probs,
-        matThreshold
-      );
       materialPrediction = materialResult.prediction;
       materialConfidence = materialResult.confidence;
       materialStatus = materialResult.status;
 
       recordTelemetry('material_classifier', 'Inference Successful');
 
+      const rejectionDetailMap: Record<MaterialRejectionReason, string> = {
+        below_confidence_threshold: 'below confidence threshold',
+        insufficient_probability_margin: `narrow margin vs runner-up (${(materialResult.probabilityMargin * 100).toFixed(1)}%)`,
+        high_prediction_entropy: `high uncertainty entropy (${materialResult.normalizedEntropy.toFixed(2)})`,
+        insufficient_logit_margin: `weak logit separation (${materialResult.logitMargin?.toFixed(2) ?? 'n/a'})`,
+        high_ood_energy: 'out-of-distribution energy gate triggered',
+        unsupported_category: 'unsupported fabric category',
+      };
+
       emitStage(
         'material_identification',
         'Material identification',
         materialStatus === 'Experimental Prediction' ? 'completed' : 'warning',
         materialPrediction === 'Unknown'
-          ? `Unknown. Top visual category: ${materialResult.topCategory} (${(materialResult.confidence * 100).toFixed(1)}%); threshold or unsupported category.`
-          : `${materialPrediction} (${(materialResult.confidence * 100).toFixed(1)}%) — experimental visual prediction, not verified fiber composition.`,
+          ? `Unknown / Needs Review. Top visual category: ${materialResult.topCategory} (${(materialResult.confidence * 100).toFixed(1)}%; ${materialResult.rejectionReason ? rejectionDetailMap[materialResult.rejectionReason] : 'uncertain'}).`
+          : `${materialPrediction} (${(materialResult.confidence * 100).toFixed(1)}%, margin ${(materialResult.probabilityMargin * 100).toFixed(1)}%) — experimental visual prediction, not verified fiber composition or OOD-validated.`,
         materialMs
       );
     } catch (err) {
@@ -2226,6 +2583,8 @@ export async function runSectionInference(
           `${sectionId}_annotated.png`,
           maskPngBuffer
         );
+      } else {
+        removeUploadArtifactIfPresent(`${sectionId}_annotated.png`);
       }
 
       localizationMs = Number(
@@ -2254,6 +2613,7 @@ export async function runSectionInference(
 
       localizationMode = 'none';
       localizationMs = null;
+      removeUploadArtifactIfPresent(`${sectionId}_annotated.png`);
 
       recordTelemetry('defect_localizer', 'Inference Failed', msg);
       errorMessage = errorMessage || `Defect localization error: ${msg}`;
@@ -2267,6 +2627,7 @@ export async function runSectionInference(
     }
   } else if (localizerMeta?.exists && localizerMeta?.loadError) {
     localizationMode = 'none';
+    removeUploadArtifactIfPresent(`${sectionId}_annotated.png`);
 
     emitStage(
       'defect_localization',
@@ -2276,6 +2637,7 @@ export async function runSectionInference(
     );
   } else {
     localizationMode = 'none';
+    removeUploadArtifactIfPresent(`${sectionId}_annotated.png`);
 
     emitStage(
       'defect_localization',

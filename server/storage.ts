@@ -192,15 +192,27 @@ export function upsertSession(session: InspectionSession): InspectionSession {
   return updated;
 }
 
+export function extractUploadFilename(url: string | null | undefined): string | null {
+  if (!url || !url.startsWith('/api/uploads/')) return null;
+  const withoutQuery = url.split('?')[0];
+  const filename = withoutQuery.replace('/api/uploads/', '').trim();
+  return filename.length > 0 ? filename : null;
+}
+
 export function deleteSessionById(id: string): boolean {
   const sessions = loadSessions();
   const target = sessions.find((s) => s.id === id);
   if (!target) return false;
 
   for (const sec of target.sections) {
-    for (const url of [sec.originalImageUrl, sec.enhancedImageUrl, sec.annotatedImageUrl]) {
-      if (url && url.startsWith('/api/uploads/')) {
-        const fname = url.replace('/api/uploads/', '');
+    for (const url of [
+      sec.originalImageUrl,
+      sec.enhancedImageUrl,
+      sec.annotatedImageUrl,
+      sec.visualInspection?.annotatedImageUrl,
+    ]) {
+      const fname = extractUploadFilename(url);
+      if (fname) {
         try {
           const full = resolveSafePath(UPLOADS_DIR, fname);
           if (fs.existsSync(full)) fs.unlinkSync(full);

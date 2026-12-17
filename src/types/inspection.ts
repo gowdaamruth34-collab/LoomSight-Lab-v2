@@ -67,6 +67,13 @@ export interface EnhancementRecommendation {
   method: string | null;
 }
 
+export interface FabricColorSummary {
+  name: string;
+  hex: string;
+  rgb: [number, number, number];
+  lightingNote: string;
+}
+
 export interface QualityMetrics {
   brightness: number; // 0 - 255 mean luminance
   sharpness: number; // Laplacian variance
@@ -83,6 +90,7 @@ export interface QualityMetrics {
     width: number;
     height: number;
   };
+  fabricColor?: FabricColorSummary;
   imageCondition: ImageConditionLabel;
   qualitySeverity: QualitySeverity;
   roiStatus: RoiStatus;
@@ -171,6 +179,49 @@ export interface ClassProbability {
   probability: number;
 }
 
+export type ActualDefectGroundTruth =
+  | 'unreviewed'
+  | 'broken_end'
+  | 'hole'
+  | 'oil_spot'
+  | 'multiple'
+  | 'defect_free';
+
+export type BoxReviewVerdict = 'unreviewed' | 'match' | 'false_positive';
+
+export interface SectionVerification {
+  groundTruth: ActualDefectGroundTruth;
+  boxVerdicts: BoxReviewVerdict[];
+  missedDefects: number;
+  notes: string;
+  verifiedAt: string | null;
+}
+
+export type VisualDefectLabel = 'stain' | 'hole' | 'broken_end' | 'oil_spot';
+
+export interface VisualInspectionFinding {
+  regionNumber: number;
+  label: VisualDefectLabel;
+  displayName: string;
+  confidence: number;
+  x: number; // normalized [0, 1] left
+  y: number; // normalized [0, 1] top
+  width: number; // normalized [0, 1]
+  height: number; // normalized [0, 1]
+  reason: string;
+}
+
+export interface VisualInspectionResult {
+  provider: string;
+  analyzedAt: string;
+  annotatedImageUrl: string | null;
+  findings: VisualInspectionFinding[];
+  materialAssessment: string | null;
+  summary: string;
+  modelDiagnosticNote: string;
+  latencyMs: number;
+}
+
 export interface SectionRecord {
   id: string;
   sessionId: string;
@@ -197,6 +248,7 @@ export interface SectionRecord {
   materialConfidence: number | null;
   materialStatus?: MaterialStatus;
   materialProbabilities?: ClassProbability[];
+  visualInspection?: VisualInspectionResult | null;
   stageTrace?: InspectionStageEvent[];
   timings: ProcessingTimings;
   modelSnapshot: {
@@ -204,6 +256,7 @@ export interface SectionRecord {
     localizer: string;
     material: string;
   };
+  verification?: SectionVerification;
   errorMessage: string | null;
 }
 

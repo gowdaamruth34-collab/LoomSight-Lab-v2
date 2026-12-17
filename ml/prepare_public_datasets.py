@@ -268,18 +268,24 @@ def find_mvtec_mask(
         return None
 
     target_stem = normalized_stem(image_path)
+    mask_suffix_stem = f"{target_stem}mask"
+    fallback_match: Optional[Path] = None
 
-    for candidate in mask_root.rglob("*"):
+    for candidate in sorted(mask_root.rglob("*")):
         if not candidate.is_file():
             continue
 
         if candidate.suffix.lower() not in VALID_EXTENSIONS:
             continue
 
-        if normalized_stem(candidate) == target_stem:
+        cand_stem = normalized_stem(candidate)
+        if cand_stem == target_stem:
             return candidate
+        if cand_stem == mask_suffix_stem and fallback_match is None:
+            fallback_match = candidate
 
-    return None
+    return fallback_match
+
 
 
 def parse_aitex_code(filename: str) -> Optional[str]:

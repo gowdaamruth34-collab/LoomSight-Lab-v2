@@ -1,5 +1,4 @@
-
-# Dependencies and build
+﻿# Dependencies and build
 node_modules/
 build/
 dist/
@@ -15,39 +14,23 @@ __pycache__/
 .env*
 !.env.example
 
-# Training outputs
-runs/
-*.log
-
-# Dataset files
+# Dataset and training outputs
 data/
 datasets/
+runs/
+reports/
+ml/checkpoints/
+
+# Model binaries are already tracked in GitHub.
+# Do not automatically add new model binaries.
+*.pt
 
 # Temporary files
 .DS_Store
 Thumbs.db
 *.tmp
 
-# Keep trained production models
-!models/
-# Local audit and annotation review data
-reports/# Training checkpoints
-ml/checkpoints/node_modules/
-build/
-dist/
-coverage/
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-.env*
-!.env.example
-data/
-datasets/
-runs/
-reports/
-**/reports/
-ml/checkpoints/
-.DS_Store
-Thumbs.db
-*.tmp
+# Local AI Studio and session artifacts
+.aistudio/
+Slfe/
+public/assets/aistudio/
