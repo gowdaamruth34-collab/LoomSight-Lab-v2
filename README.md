@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # LoomSight Lab
 
 Local textile inspection development app. The Express backend and Vite frontend
@@ -43,3 +44,7 @@ explicit `--approve-reviewed-dataset` flag. It writes a uniquely named
 candidate checkpoint under `ml/checkpoints/`; it does not evaluate the
 independent test split, export ONNX, or replace an active model. Keep the test
 split for a separate, approved evaluation.
+=======
+# mini-loomsight-lab-1-
+mini-loomsight-lab (1)
+>>>>>>> v2/main
