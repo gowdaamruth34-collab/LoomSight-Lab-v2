@@ -43,13 +43,18 @@
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .animate-loom-scan {
-    animation: loom-scan-sweep 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
+.animate-loom-scan {
+  animation: loom-scan-sweep 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
 
+.animate-capture-flash {
+  animation: capture-shutter-flash 320ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-loom-scan,
   .animate-capture-flash {
-    animation: capture-shutter-flash 320ms ease-out forwards;
+    animation: none !important;
   }
 }
 

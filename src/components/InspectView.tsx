@@ -180,8 +180,14 @@ export function InspectView({
   const [lastCameraSection, setLastCameraSection] =
     useState<SectionRecord | null>(null);
   const [cameraPreviewVariant, setCameraPreviewVariant] = useState<
-    'localized' | 'original'
+    'visual' | 'localized' | 'original'
   >('localized');
+  const [autoCameraVisualMarkup, setAutoCameraVisualMarkup] = useState(true);
+  const [cameraScanning, setCameraScanning] = useState(false);
+  const [cameraCapturePreviewUrl, setCameraCapturePreviewUrl] = useState<string | null>(null);
+  const [cameraVisualInspecting, setCameraVisualInspecting] = useState(false);
+  const [cameraVisualInspectError, setCameraVisualInspectError] = useState<string | null>(null);
+  const [cameraSessionId, setCameraSessionId] = useState<string | null>(null);
   const [previewVariant, setPreviewVariant] = useState<
     'visual' | 'localized' | 'enhanced' | 'original'
   >('visual');
@@ -226,6 +232,14 @@ export function InspectView({
     };
   }, [videoPreviewUrl]);
 
+  useEffect(() => {
+    return () => {
+      if (cameraCapturePreviewUrl) {
+        URL.revokeObjectURL(cameraCapturePreviewUrl);
+      }
+    };
+  }, [cameraCapturePreviewUrl]);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -236,6 +250,7 @@ export function InspectView({
   const timerRef = useRef<number | null>(null);
   const lastCaptureAtRef = useRef<number>(0);
   const lastCapturedHashRef = useRef<string | null>(null);
+  const cameraVisualMarkupAttemptedRef = useRef<string | null>(null);
   const capturingLockRef = useRef<boolean>(false);
   const captureFlashTimerRef = useRef<number | null>(null);
 
@@ -594,7 +609,11 @@ export function InspectView({
         lastCapturedHashRef.current = sec.dhash;
         setRetakeTargetId(null);
         setLastCameraSection(sec);
-        setCameraPreviewVariant(sec.annotatedImageUrl ? 'localized' : 'original');
+        if (source === 'webcam') {
+          setCameraSessionId(activeSess.id);
+          setCameraCapturePreviewUrl(null);
+          setCameraPreviewVariant(sec.annotatedImageUrl ? 'localized' : 'original');
+        }
 
         setCaptureBanner(
           `Fabric section #${sec.sectionIndex} successfully captured (${sec.status}).`
@@ -676,10 +695,18 @@ export function InspectView({
           return;
         }
 
-        const sx = Math.round(DEFAULT_ROI_BOX.x * vw);
-        const sy = Math.round(DEFAULT_ROI_BOX.y * vh);
-        const sw = Math.round(DEFAULT_ROI_BOX.width * vw);
-        const sh = Math.round(DEFAULT_ROI_BOX.height * vh);
+        const roiX = Math.round(DEFAULT_ROI_BOX.x * vw);
+        const roiY = Math.round(DEFAULT_ROI_BOX.y * vh);
+        const roiW = Math.round(DEFAULT_ROI_BOX.width * vw);
+        const roiH = Math.round(DEFAULT_ROI_BOX.height * vh);
+
+        // Small webcam ROIs lose too much useful fabric detail.
+        // Use the complete camera frame when the ROI is below 480 x 360.
+        const useFullFrame = roiW < 480 || roiH < 360;
+        const sx = useFullFrame ? 0 : roiX;
+        const sy = useFullFrame ? 0 : roiY;
+        const sw = useFullFrame ? vw : roiW;
+        const sh = useFullFrame ? vh : roiH;
 
         const capCanvas = captureCanvasRef.current;
         capCanvas.width = sw;
@@ -704,6 +731,9 @@ export function InspectView({
         if (!blob) {
           throw new Error('Could not create an image from the camera frame.');
         }
+
+        setCameraCapturePreviewUrl(URL.createObjectURL(blob));
+        setCameraScanning(true);
 
         setCaptureFlash(true);
         if (captureFlashTimerRef.current !== null) {
@@ -732,6 +762,7 @@ export function InspectView({
         ]);
       } finally {
         capturingLockRef.current = false;
+        setCameraScanning(false);
       }
     },
     [
@@ -864,9 +895,19 @@ export function InspectView({
   }, []);
 
   const runVisualInspectForSection = useCallback(
-    async (sessionId: string, sec: SectionRecord): Promise<SectionRecord | null> => {
-      setVisualInspecting(true);
-      setVisualInspectError(null);
+    async (
+      sessionId: string,
+      sec: SectionRecord,
+      target: 'upload' | 'camera' = 'upload'
+    ): Promise<SectionRecord | null> => {
+      if (target === 'camera') {
+        setCameraVisualInspecting(true);
+        setCameraVisualInspectError(null);
+      } else {
+        setVisualInspecting(true);
+        setVisualInspectError(null);
+      }
+
       try {
         const res = await apiFetch(
           `/api/sessions/${sessionId}/sections/${sec.id}/visual-inspect`,
@@ -878,24 +919,54 @@ export function InspectView({
             data.error || data.message || `Visual defect markup failed (HTTP ${res.status}).`
           );
         }
+
         const updatedSec = data.section as SectionRecord;
-        setLastInspectedSection(updatedSec);
-        if (updatedSec.visualInspection?.annotatedImageUrl) {
-          setPreviewVariant('visual');
+        if (target === 'camera') {
+          setLastCameraSection(updatedSec);
+          if (updatedSec.visualInspection?.annotatedImageUrl) {
+            setCameraPreviewVariant('visual');
+          }
+        } else {
+          setLastInspectedSection(updatedSec);
+          if (updatedSec.visualInspection?.annotatedImageUrl) {
+            setPreviewVariant('visual');
+          }
         }
+
         onSessionUpdated(data.session as InspectionSession);
         return updatedSec;
       } catch (err) {
-        setVisualInspectError(
-          err instanceof Error ? err.message : 'Visual defect markup failed.'
-        );
+        const message = err instanceof Error ? err.message : 'Visual defect markup failed.';
+        if (target === 'camera') {
+          setCameraVisualInspectError(message);
+        } else {
+          setVisualInspectError(message);
+        }
         return null;
       } finally {
-        setVisualInspecting(false);
+        if (target === 'camera') {
+          setCameraVisualInspecting(false);
+        } else {
+          setVisualInspecting(false);
+        }
       }
     },
     [onSessionUpdated]
   );
+
+  useEffect(() => {
+    const sec = lastCameraSection;
+    if (!autoCameraVisualMarkup || !sec || !cameraSessionId) return;
+    if (cameraVisualMarkupAttemptedRef.current === sec.id) return;
+
+    cameraVisualMarkupAttemptedRef.current = sec.id;
+    void runVisualInspectForSection(cameraSessionId, sec, 'camera');
+  }, [
+    autoCameraVisualMarkup,
+    cameraSessionId,
+    lastCameraSection,
+    runVisualInspectForSection,
+  ]);
 
   const handleFileUpload = async (
     file: File,
@@ -1979,6 +2050,19 @@ export function InspectView({
                 />
 
                 <button
+                  type="button"
+                  onClick={() => setAutoCameraVisualMarkup((value) => !value)}
+                  aria-pressed={autoCameraVisualMarkup}
+                  className={`px-3 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap ${
+                    autoCameraVisualMarkup
+                      ? 'bg-cyan-50 text-cyan-800 border-cyan-300'
+                      : 'bg-white text-slate-600 border-slate-300'
+                  }`}
+                >
+                  Circle Defects: {autoCameraVisualMarkup ? 'ON' : 'OFF'}
+                </button>
+
+                <button
                   onClick={() => void handleCalibrateToCamera()}
                   disabled={!liveMetrics}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
@@ -1997,6 +2081,25 @@ export function InspectView({
                 )}
               </div>
             </div>
+
+            {cameraCapturePreviewUrl && cameraScanning && (
+              <div className="bg-white border border-cyan-200 rounded-lg p-4 space-y-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-cyan-800">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Camera capture ? ONNX inspection in progress
+                </div>
+                <div className="relative aspect-[4/3] bg-slate-950 rounded-lg overflow-hidden">
+                  <img
+                    src={cameraCapturePreviewUrl}
+                    alt="Captured webcam frame being inspected"
+                    className="w-full h-full object-contain"
+                  />
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <div className="absolute inset-x-0 top-0 h-1 bg-cyan-300 shadow-[0_0_18px_5px_rgba(34,211,238,0.75)] animate-loom-scan" />
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Live Camera Latest Detection Card */}
             {lastCameraSection && (
@@ -2019,6 +2122,18 @@ export function InspectView({
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
                   <div className="md:col-span-6 space-y-2">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {lastCameraSection.visualInspection?.annotatedImageUrl && (
+                        <button
+                          onClick={() => setCameraPreviewVariant('visual')}
+                          className={`px-2.5 py-1 rounded border font-medium ${
+                            cameraPreviewVariant === 'visual'
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300'
+                          }`}
+                        >
+                          Visual AI Markup
+                        </button>
+                      )}
                       {lastCameraSection.annotatedImageUrl && (
                         <button
                           onClick={() => setCameraPreviewVariant('localized')}
@@ -2041,6 +2156,16 @@ export function InspectView({
                       >
                         Original Capture (unchanged)
                       </button>
+                      {lastCameraSection.visualInspection?.annotatedImageUrl && (
+                        <a
+                          href={lastCameraSection.visualInspection.annotatedImageUrl}
+                          download={`${session?.id || 'inspection'}-section-${lastCameraSection.sectionIndex}-visual-ai.png`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 font-medium hover:bg-cyan-100"
+                        >
+                          <Download className="w-3 h-3" />
+                          Download Visual AI photo
+                        </a>
+                      )}
                       {lastCameraSection.annotatedImageUrl && (
                         <a
                           href={lastCameraSection.annotatedImageUrl}
@@ -2056,10 +2181,13 @@ export function InspectView({
                     <div className="aspect-[4/3] bg-slate-950 rounded-lg overflow-hidden border border-slate-200">
                       <img
                         src={
-                          cameraPreviewVariant === 'localized' &&
-                          lastCameraSection.annotatedImageUrl
-                            ? lastCameraSection.annotatedImageUrl
-                            : lastCameraSection.originalImageUrl
+                          cameraPreviewVariant === 'visual' &&
+                          lastCameraSection.visualInspection?.annotatedImageUrl
+                            ? lastCameraSection.visualInspection.annotatedImageUrl
+                            : cameraPreviewVariant === 'localized' &&
+                                lastCameraSection.annotatedImageUrl
+                              ? lastCameraSection.annotatedImageUrl
+                              : lastCameraSection.originalImageUrl
                         }
                         alt={`Live scan section ${lastCameraSection.sectionIndex}`}
                         className="w-full h-full object-contain"
@@ -2068,6 +2196,70 @@ export function InspectView({
                   </div>
 
                   <div className="md:col-span-6 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = cameraSessionId || session?.id;
+                          if (id) {
+                            void runVisualInspectForSection(id, lastCameraSection, 'camera');
+                          }
+                        }}
+                        disabled={cameraVisualInspecting || !(cameraSessionId || session?.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-700 text-white text-xs font-semibold hover:bg-cyan-800 disabled:opacity-40"
+                      >
+                        {cameraVisualInspecting
+                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          : <RefreshCw className="w-3.5 h-3.5" />}
+                        {lastCameraSection.visualInspection
+                          ? 'Re-run Visual Markup'
+                          : 'Mark Defects on Photo'}
+                      </button>
+                      {cameraVisualInspecting && (
+                        <span className="text-cyan-800 text-xs">Visual AI is marking the captured photo?</span>
+                      )}
+                    </div>
+
+                    {cameraVisualInspectError && (
+                      <div className="p-2.5 rounded border border-red-200 bg-red-50 text-red-800">
+                        Visual AI markup failed: {cameraVisualInspectError}
+                      </div>
+                    )}
+
+                    {lastCameraSection.visualInspection && (
+                      <div className="p-2.5 rounded border border-cyan-200 bg-cyan-50/60 space-y-2">
+                        <div className="font-semibold text-cyan-950">
+                          Visual AI Findings ({lastCameraSection.visualInspection.findings.length})
+                        </div>
+                        {lastCameraSection.visualInspection.findings.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {lastCameraSection.visualInspection.findings.map((finding) => (
+                              <span
+                                key={`${finding.regionNumber}-${finding.label}`}
+                                className="px-2 py-1 rounded bg-white border border-cyan-200 text-cyan-900"
+                              >
+                                {finding.displayName} ? {(finding.confidence * 100).toFixed(1)}%
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-cyan-900">
+                            {lastCameraSection.visualInspection.summary || 'No Visual AI findings were returned.'}
+                          </div>
+                        )}
+                        {lastCameraSection.visualInspection.summary && (
+                          <p className="text-cyan-900">
+                            {lastCameraSection.visualInspection.summary}
+                          </p>
+                        )}
+                        {lastCameraSection.visualInspection.modelDiagnosticNote && (
+                          <p className="text-[11px] text-slate-600">
+                            {lastCameraSection.visualInspection.modelDiagnosticNote}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {lastCameraSection.qualityMetrics.fabricColor && (
                       <div className="p-2.5 rounded bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
                         <div>
@@ -2580,7 +2772,7 @@ export function InspectView({
                       />
 
                       {/* Real-time scanning overlay shown only during inference */}
-                      {uploading && (
+                      {(uploading || visualInspecting) && (
                         <div className="absolute inset-0 pointer-events-none">
                           <div className="absolute inset-0 bg-slate-950/25" />
 
